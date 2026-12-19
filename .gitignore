@@ -1,0 +1,16 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+
+# Environment secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Runtime pipeline cache & browser verification artifacts
+.pipeline_runtime/
+.playwright-cli/
+
+# OS & editor files
+.DS_Store
+*.log

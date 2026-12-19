@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   Copy,
   Download,
@@ -16,6 +17,7 @@ import {
   SCENE_LIGHT_PRESETS,
   SHOT_SIZES,
 } from '../data/cheatsheetData';
+import type { WorkbenchImportShotInput } from '../pipeline/types';
 import {
   buildSixElementPrompt,
   evaluateShotSequenceRhythm,
@@ -23,6 +25,13 @@ import {
   type ShotRecord,
   type VisualStyleMode,
 } from '../utils/promptBuilder';
+
+interface PromptWorkbenchViewProps {
+  onImportShotsToPipeline?: (
+    shots: WorkbenchImportShotInput[],
+    mode: 'append' | 'replace'
+  ) => Promise<void>;
+}
 
 const STORAGE_KEY = 'ai_duanju_shot_sequence_v1';
 
@@ -142,12 +151,15 @@ const QUICK_CASE_PRESETS: Array<{
   },
 ];
 
-export const PromptWorkbenchView: React.FC = () => {
+export const PromptWorkbenchView: React.FC<PromptWorkbenchViewProps> = ({
+  onImportShotsToPipeline,
+}) => {
   const [draft, setDraft] = useState<PromptDraftInput>(QUICK_CASE_PRESETS[0].draft);
   const [durationSec, setDurationSec] = useState<number>(3);
   const [shotNotes, setShotNotes] = useState<string>('');
   const [validationError, setValidationError] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [pushingPipeline, setPushingPipeline] = useState(false);
 
   const [shots, setShots] = useState<ShotRecord[]>(() => {
     try {
@@ -256,6 +268,75 @@ export const PromptWorkbenchView: React.FC = () => {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  };
+
+  const handlePushCurrentDraftToPipeline = async () => {
+    if (!onImportShotsToPipeline) return;
+    if (!draft.subjectDescription.trim()) {
+      setValidationError('请先填写「主体描述」，再推入制片流水线。');
+      return;
+    }
+    setValidationError(null);
+    const shotSizeObj =
+      SHOT_SIZES.find((s) => s.id === draft.shotSizeId) ?? SHOT_SIZES[3];
+    const angleObj =
+      CAMERA_ANGLES.find((a) => a.id === draft.angleId) ?? CAMERA_ANGLES[0];
+    const movementObj =
+      CAMERA_MOVEMENTS.find((m) => m.id === draft.movementId) ?? CAMERA_MOVEMENTS[0];
+    const focalObj =
+      FOCAL_LENGTHS.find((f) => f.id === draft.focalLengthId) ?? FOCAL_LENGTHS[2];
+
+    setPushingPipeline(true);
+    try {
+      await onImportShotsToPipeline(
+        [
+          {
+            shotSizeLabel: shotSizeObj.name,
+            angleLabel: angleObj.name,
+            movementLabel: movementObj.name,
+            focalLength: focalObj.mm,
+            durationSec: Math.min(12, Math.max(1, durationSec)),
+            hasDialogue: draft.hasDialogue,
+            prompt: built.prompt,
+            notes: shotNotes.trim() || draft.subjectDescription.trim(),
+          },
+        ],
+        'append'
+      );
+    } catch (err) {
+      setValidationError(
+        err instanceof Error ? err.message : '推入制片流水线失败'
+      );
+    } finally {
+      setPushingPipeline(false);
+    }
+  };
+
+  const handlePushSequenceToPipeline = async () => {
+    if (!onImportShotsToPipeline || shots.length === 0) return;
+    setValidationError(null);
+    setPushingPipeline(true);
+    try {
+      await onImportShotsToPipeline(
+        shots.map((s) => ({
+          shotSizeLabel: s.shotSizeLabel,
+          angleLabel: s.angleLabel,
+          movementLabel: s.movementLabel,
+          focalLength: s.focalLength,
+          durationSec: s.durationSec,
+          hasDialogue: s.hasDialogue,
+          prompt: s.prompt,
+          notes: s.notes,
+        })),
+        'append'
+      );
+    } catch (err) {
+      setValidationError(
+        err instanceof Error ? err.message : '导入分镜序列至流水线失败'
+      );
+    } finally {
+      setPushingPipeline(false);
+    }
   };
 
   return (
@@ -705,13 +786,29 @@ export const PromptWorkbenchView: React.FC = () => {
               </div>
             </div>
 
-            <button
-              type="submit"
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="h-4 w-4" />
-              <span>加入下方分镜序列并检测节奏</span>
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="submit"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-4 w-4" />
+                <span>加入下方分镜序列</span>
+              </button>
+
+              {onImportShotsToPipeline && (
+                <button
+                  type="button"
+                  disabled={pushingPipeline}
+                  onClick={() => void handlePushCurrentDraftToPipeline()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <span>
+                    {pushingPipeline ? '推入中...' : '推入流水线新增单镜'}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </form>
@@ -739,7 +836,18 @@ export const PromptWorkbenchView: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {shots.length > 0 && onImportShotsToPipeline && (
+              <button
+                type="button"
+                disabled={pushingPipeline}
+                onClick={() => void handlePushSequenceToPipeline()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <span>本场序列追加至流水线</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
             {shots.length > 0 && (
               <button
                 type="button"

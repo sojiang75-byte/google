@@ -1,13 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
   Clapperboard,
   Download,
   FolderKanban,
+  Workflow,
 } from 'lucide-react';
 import { CheatsheetReferenceView } from './components/CheatsheetReferenceView';
 import { PackExplorerView } from './components/PackExplorerView';
+import {
+  PipelineStudioView,
+  type IncomingScriptHandoff,
+} from './components/PipelineStudioView';
 import { PromptWorkbenchView } from './components/PromptWorkbenchView';
+import type { WorkbenchImportShotInput } from './pipeline/types';
 import type {
   CheatsheetPdfMeta,
   ClientSkillPack,
@@ -24,6 +30,12 @@ const SECTION_META: Record<
   WorkspaceSection,
   { label: string; breadcrumb: string; subtitle: string }
 > = {
+  pipeline: {
+    label: '自动化制片流水线',
+    breadcrumb: '剧组工作区 / 自动化制片流水线',
+    subtitle:
+      '剧本 → 分镜 → 生图 → 生视频 → 配音 → 字幕 → 合成全链路调度，内置角色资产锁定卡、断点续跑、内容哈希缓存与单镜增量重做',
+  },
   packs: {
     label: '技能包与剧本库',
     breadcrumb: '剧组工作区 / 技能包与剧本库',
@@ -42,12 +54,59 @@ const SECTION_META: Record<
 };
 
 export const App: React.FC = () => {
-  const [activeSection, setActiveSection] = useState<WorkspaceSection>('packs');
+  const [activeSection, setActiveSection] =
+    useState<WorkspaceSection>('pipeline');
   const [packs, setPacks] = useState<ClientSkillPack[]>([]);
   const [selectedPackName, setSelectedPackName] = useState<string>('');
   const [pdfMeta, setPdfMeta] = useState<CheatsheetPdfMeta | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [incomingScriptPayload, setIncomingScriptPayload] =
+    useState<IncomingScriptHandoff | null>(null);
+  const [crossModuleNotice, setCrossModuleNotice] = useState<string | null>(
+    null
+  );
+
+  const handleSendScriptToPipeline = useCallback(
+    (title: string, scriptText: string) => {
+      setIncomingScriptPayload({
+        id: `handoff-${Date.now()}`,
+        title,
+        scriptText,
+      });
+      setCrossModuleNotice(
+        `已从技能包导入「${title}」内容至剧本拆镜框，核对后点击「按锁定卡拆解剧本为分镜」即可生成分镜表。`
+      );
+      setActiveSection('pipeline');
+    },
+    []
+  );
+
+  const handleConsumeIncomingScript = useCallback(() => {
+    setIncomingScriptPayload(null);
+  }, []);
+
+  const handleImportShotsFromWorkbench = useCallback(
+    async (
+      shotsToImport: WorkbenchImportShotInput[],
+      mode: 'append' | 'replace'
+    ) => {
+      const res = await fetch('/api/pipeline/import-workbench-shots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shots: shotsToImport, mode }),
+      });
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || `导入失败 (${res.status})`);
+      }
+      setCrossModuleNotice(
+        `已从光影与镜头工作台导入 ${shotsToImport.length} 个六要素镜头至当前剧集分镜矩阵，可直接启动并发流水线或单镜精修。`
+      );
+      setActiveSection('pipeline');
+    },
+    []
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -94,14 +153,27 @@ export const App: React.FC = () => {
               AI 短剧技能工作台
             </div>
             <div className="text-xs text-slate-500 mt-1 tabular-nums">
-              {packs.length || 5} 套技能包 · {totalSkillsCount || 9} 份 SKILL · 1 本讲义
+              自动化流水线 · {packs.length || 5} 套技能包 · {totalSkillsCount || 9} 份 SKILL
             </div>
           </div>
 
           <nav
             aria-label="主工作区导航"
-            className="p-2.5 lg:p-3 grid grid-cols-3 lg:flex lg:flex-col gap-1"
+            className="p-2.5 lg:p-3 grid grid-cols-2 sm:grid-cols-4 lg:flex lg:flex-col gap-1"
           >
+            <button
+              type="button"
+              onClick={() => setActiveSection('pipeline')}
+              className={`flex items-center justify-center lg:justify-start gap-1.5 lg:gap-2.5 px-2 lg:px-3 py-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                activeSection === 'pipeline'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <Workflow className="h-3.5 w-3.5 lg:h-4 lg:w-4 shrink-0" />
+              <span className="truncate">自动化流水线</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setActiveSection('packs')}
@@ -223,7 +295,14 @@ export const App: React.FC = () => {
             </p>
           </div>
 
-          {loading ? (
+          {activeSection === 'pipeline' ? (
+            <PipelineStudioView
+              incomingScriptPayload={incomingScriptPayload}
+              onConsumeIncomingScript={handleConsumeIncomingScript}
+              crossModuleNotice={crossModuleNotice}
+              onDismissCrossModuleNotice={() => setCrossModuleNotice(null)}
+            />
+          ) : loading ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 animate-pulse">
               <div className="h-28 bg-white border border-slate-200 rounded-lg" />
               <div className="h-28 bg-white border border-slate-200 rounded-lg" />
@@ -238,9 +317,12 @@ export const App: React.FC = () => {
               packs={packs}
               selectedPackName={selectedPackName}
               onSelectPack={setSelectedPackName}
+              onSendToPipeline={handleSendScriptToPipeline}
             />
           ) : activeSection === 'workbench' ? (
-            <PromptWorkbenchView />
+            <PromptWorkbenchView
+              onImportShotsToPipeline={handleImportShotsFromWorkbench}
+            />
           ) : (
             <CheatsheetReferenceView pdfMeta={pdfMeta} />
           )}

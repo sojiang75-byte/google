@@ -9,6 +9,7 @@ import {
   FolderArchive,
   Image as ImageIcon,
   Search,
+  Wand2,
 } from 'lucide-react';
 import type {
   ClientArchiveEntryMeta,
@@ -26,6 +27,7 @@ interface PackExplorerViewProps {
   packs: ClientSkillPack[];
   selectedPackName: string;
   onSelectPack: (archiveName: string) => void;
+  onSendToPipeline?: (title: string, scriptText: string) => void;
 }
 
 function renderInlineEmphasis(text: string): React.ReactNode {
@@ -56,6 +58,7 @@ export const PackExplorerView: React.FC<PackExplorerViewProps> = ({
   packs,
   selectedPackName,
   onSelectPack,
+  onSendToPipeline,
 }) => {
   const [fileQuery, setFileQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | 'skill' | 'docs' | 'assets'>('all');
@@ -417,6 +420,24 @@ export const PackExplorerView: React.FC<PackExplorerViewProps> = ({
                         Markdown 源码
                       </button>
                     </div>
+                  )}
+
+                  {entryContent.textContent && onSendToPipeline && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const raw = entryContent.textContent ?? '';
+                        const bodyText =
+                          entryContent.kind === 'markdown'
+                            ? stripYamlFrontmatter(raw).body.trim()
+                            : raw.trim();
+                        onSendToPipeline(entryContent.displayName, bodyText || raw);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Wand2 className="h-3.5 w-3.5" />
+                      <span>送入流水线拆镜</span>
+                    </button>
                   )}
 
                   {entryContent.textContent && (

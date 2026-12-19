@@ -55,4 +55,4 @@ export interface CheatsheetPdfMeta {
   sizeBytes: number;
 }
 
-export type WorkspaceSection = 'packs' | 'workbench' | 'cheatsheet';
+export type WorkspaceSection = 'pipeline' | 'packs' | 'workbench' | 'cheatsheet';
