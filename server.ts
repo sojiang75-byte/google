@@ -7,7 +7,15 @@ import {
   sanitizeVisualQualityTier,
   type ShotRerunMode,
 } from './src/pipeline/orchestrator.ts';
-import { isValidEpisodeId } from './src/pipeline/retryAndState.ts';
+import {
+  generateOrContinueDramaScriptWithGlm,
+  polishShotBlockingAndActionWithGlm,
+} from './src/pipeline/nebiusGlmClient.ts';
+import {
+  isValidEpisodeId,
+  PipelinePermanentError,
+  PipelineTransientError,
+} from './src/pipeline/retryAndState.ts';
 import type {
   AdapterProviderId,
   AssetLockCard,
@@ -286,6 +294,7 @@ async function startServer() {
       const allowedProviders: AdapterProviderId[] = [
         'offline-simulator',
         'gemini-hybrid',
+        'minimax-h3',
         'custom-http',
       ];
       const providerId = allowedProviders.includes(body.providerId as AdapterProviderId)
@@ -415,6 +424,121 @@ async function startServer() {
     }
   });
 
+  // Nebius GLM-5.4 AI Screenwriter & Shot Director Endpoints
+  app.post('/api/pipeline/llm/generate-script', async (req, res) => {
+    try {
+      const mode =
+        req.body?.mode === 'continue-next'
+          ? 'continue-next'
+          : 'expand-or-polish';
+      const premiseOrDraft =
+        typeof req.body?.premiseOrDraft === 'string'
+          ? req.body.premiseOrDraft.slice(0, 30000)
+          : '';
+      const directorHint =
+        typeof req.body?.directorHint === 'string'
+          ? req.body.directorHint.trim().slice(0, 1000)
+          : '';
+
+      if (mode === 'expand-or-polish' && !premiseOrDraft.trim() && !directorHint) {
+        res
+          .status(400)
+          .json({ error: '请先输入剧本草稿、一句话故事梗概或导演创作指令' });
+        return;
+      }
+
+      const snap = orchestrator.getSnapshot();
+      const highestNum = snap.episodes.reduce(
+        (max, item) => Math.max(max, item.episodeNumber),
+        snap.project.episodeNumber ?? 1
+      );
+
+      const generated = await generateOrContinueDramaScriptWithGlm({
+        mode,
+        lockCard: snap.project.lockCard,
+        continuityHandoff: snap.continuityHandoff,
+        premiseOrDraft,
+        directorHint,
+        nextEpisodeNumber: highestNum + 1,
+      });
+
+      res.json(generated);
+    } catch (err) {
+      const status =
+        err instanceof PipelinePermanentError
+          ? err.statusCode || 400
+          : err instanceof PipelineTransientError
+            ? err.statusCode || 503
+            : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'GLM-5.4 智能编剧请求失败',
+      });
+    }
+  });
+
+  app.post('/api/pipeline/llm/polish-shot', async (req, res) => {
+    try {
+      const shotId =
+        typeof req.body?.shotId === 'string' ? req.body.shotId.trim() : '';
+      const directorHint =
+        typeof req.body?.directorHint === 'string'
+          ? req.body.directorHint.trim().slice(0, 800)
+          : '';
+
+      const snap = orchestrator.getSnapshot();
+      const baseShot = snap.project.shots.find((s) => s.id === shotId);
+      if (!baseShot) {
+        res.status(404).json({ error: '未找到指定镜头' });
+        return;
+      }
+
+      // Allow live unsaved draft overrides from the drawer with bounded string lengths
+      const draftOverride =
+        req.body?.draft && typeof req.body.draft === 'object'
+          ? (req.body.draft as Record<string, unknown>)
+          : {};
+      const mergedShot = {
+        ...baseShot,
+        ...(typeof draftOverride.shotSize === 'string'
+          ? { shotSize: draftOverride.shotSize.slice(0, 32) }
+          : {}),
+        ...(typeof draftOverride.cameraAngle === 'string'
+          ? { cameraAngle: draftOverride.cameraAngle.slice(0, 32) }
+          : {}),
+        ...(typeof draftOverride.cameraMovement === 'string'
+          ? { cameraMovement: draftOverride.cameraMovement.slice(0, 32) }
+          : {}),
+        ...(typeof draftOverride.blocking === 'string'
+          ? { blocking: draftOverride.blocking.slice(0, 240) }
+          : {}),
+        ...(typeof draftOverride.actionDescription === 'string'
+          ? { actionDescription: draftOverride.actionDescription.slice(0, 320) }
+          : {}),
+        ...(typeof draftOverride.dialogue === 'string'
+          ? { dialogue: draftOverride.dialogue.slice(0, 320) }
+          : {}),
+      };
+
+      const polished = await polishShotBlockingAndActionWithGlm({
+        shot: mergedShot,
+        lockCard: snap.project.lockCard,
+        directorHint,
+      });
+
+      res.json(polished);
+    } catch (err) {
+      const status =
+        err instanceof PipelinePermanentError
+          ? err.statusCode || 400
+          : err instanceof PipelineTransientError
+            ? err.statusCode || 503
+            : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'GLM-5.4 单镜精修请求失败',
+      });
+    }
+  });
+
   app.post('/api/pipeline/run', async (req, res) => {
     try {
       const forceAll = Boolean(req.body?.forceAll);
@@ -432,6 +556,17 @@ async function startServer() {
     }
   });
 
+  app.post('/api/pipeline/fix-storyboard', (_req, res) => {
+    try {
+      orchestrator.autoFixStoryboard();
+      res.json(orchestrator.getSnapshot());
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '自动修整分镜表失败',
+      });
+    }
+  });
+
   app.post('/api/pipeline/shots/:shotId', async (req, res) => {
     try {
       const shotId = String(req.params.shotId || '');
@@ -441,6 +576,7 @@ async function startServer() {
           : {};
       const allowedModes: ShotRerunMode[] = [
         'save-only',
+        'remaster-trim-only',
         'smart-incremental',
         'force-image-video',
         'force-video-only',
@@ -455,6 +591,79 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : '更新单镜头失败',
+      });
+    }
+  });
+
+  app.post('/api/pipeline/shots/:shotId/auto-trim', async (req, res) => {
+    try {
+      const shotId = String(req.params.shotId || '');
+      const { reason } = await orchestrator.autoTrimShotClip(shotId);
+      res.json({
+        ...orchestrator.getSnapshot(),
+        trimReason: reason,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '智能静帧/静音检测失败',
+      });
+    }
+  });
+
+  app.post('/api/pipeline/auto-trim-all', async (_req, res) => {
+    try {
+      const result = await orchestrator.autoTrimAllShots();
+      res.json({
+        ...orchestrator.getSnapshot(),
+        trimmedCount: result.trimmedCount,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '全集智能精剪失败',
+      });
+    }
+  });
+
+  app.post('/api/pipeline/reset-trims', async (_req, res) => {
+    try {
+      await orchestrator.resetAllShotTrims();
+      res.json(orchestrator.getSnapshot());
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '恢复原片时长失败',
+      });
+    }
+  });
+
+  app.post('/api/pipeline/shots/:shotId/promote-anchor', async (req, res) => {
+    try {
+      const shotId = String(req.params.shotId || '');
+      const targetType: 'character' | 'scene' | 'prop' =
+        req.body?.targetType === 'character'
+          ? 'character'
+          : req.body?.targetType === 'prop'
+            ? 'prop'
+            : 'scene';
+      const targetId =
+        typeof req.body?.targetId === 'string' ? req.body.targetId.trim() : '';
+      const seekSec =
+        typeof req.body?.seekSec === 'number' && Number.isFinite(req.body.seekSec)
+          ? Math.max(0, Math.min(30, req.body.seekSec))
+          : undefined;
+      if (!targetId) {
+        res.status(400).json({ error: '缺少目标角色或场景编号' });
+        return;
+      }
+      await orchestrator.promoteShotFrameToLockAnchor({
+        shotId,
+        targetType,
+        targetId,
+        seekSec,
+      });
+      res.json(orchestrator.getSnapshot());
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '提取实拍帧锁入资产卡失败',
       });
     }
   });
@@ -498,16 +707,146 @@ async function startServer() {
     }
   });
 
-  app.get('/api/pipeline/export-post-zip', async (_req, res) => {
+  const streamFileWithBoundedRanges = (
+    req: express.Request,
+    res: express.Response,
+    opts: {
+      filePath: string;
+      mimeType: string;
+      downloadFileName?: string | null;
+      cspHeader?: string | null;
+    }
+  ) => {
+    let stat: fs.Stats;
     try {
-      const { buffer, fileName } = await orchestrator.exportPostProductionZip();
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Type', 'application/zip');
+      stat = fs.statSync(opts.filePath);
+    } catch {
+      res.status(404).json({ error: 'Media artifact not found' });
+      return;
+    }
+
+    const total = stat.size;
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', opts.mimeType);
+    if (opts.cspHeader) {
+      res.setHeader('Content-Security-Policy', opts.cspHeader);
+    }
+    if (opts.downloadFileName) {
+      const cleanName = opts.downloadFileName
+        .replace(/[\r\n"]/g, '_')
+        .slice(0, 140);
+      const asciiFallback =
+        cleanName.replace(/[^\w.-]/g, '_').replace(/_+/g, '_') || 'media.bin';
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`
+        `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(
+          cleanName
+        )}`
       );
-      res.send(buffer);
+    }
+
+    const rangeHeader = req.headers.range;
+    const OPEN_RANGE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB per open-ended video stream slice (well below Cloud Run 32 MiB limit)
+    const MAX_EXPLICIT_CHUNK_BYTES = 16 * 1024 * 1024;
+
+    if (rangeHeader && total > 0) {
+      const match = /bytes=(\d*)-(\d*)/i.exec(rangeHeader);
+      if (match) {
+        const startStr = match[1];
+        const endStr = match[2];
+        let start = startStr ? Number(startStr) : 0;
+        let end = endStr
+          ? Math.min(total - 1, Number(endStr))
+          : Math.min(total - 1, start + OPEN_RANGE_CHUNK_BYTES - 1);
+
+        if (!startStr && endStr) {
+          // Suffix range: bytes=-500
+          const suffixLen = Number(endStr);
+          start = Math.max(0, total - suffixLen);
+          end = total - 1;
+        } else if (end - start + 1 > MAX_EXPLICIT_CHUNK_BYTES) {
+          end = start + MAX_EXPLICIT_CHUNK_BYTES - 1;
+        }
+
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start >= total ||
+          start > end
+        ) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${total}`);
+          res.end();
+          return;
+        }
+
+        const chunkLen = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunkLen));
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(opts.filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.destroy();
+        });
+        stream.pipe(res);
+        return;
+      }
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', String(total));
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const fullStream = fs.createReadStream(opts.filePath);
+    fullStream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    fullStream.pipe(res);
+  };
+
+  let cachedExportZipMeta: {
+    cacheKey: string;
+    zipPath: string;
+    fileName: string;
+  } | null = null;
+
+  app.get('/api/pipeline/export-post-zip', async (req, res) => {
+    try {
+      const snap = orchestrator.getSnapshot();
+      const cacheKey = `${snap.project.id}:${snap.project.updatedAt}:${
+        snap.project.synthesis?.ffmpegRenderedMp4Url ?? ''
+      }`;
+
+      if (
+        !cachedExportZipMeta ||
+        cachedExportZipMeta.cacheKey !== cacheKey ||
+        !fs.existsSync(cachedExportZipMeta.zipPath)
+      ) {
+        const { buffer, fileName } = await orchestrator.exportPostProductionZip();
+        const safeEp = snap.project.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const zipPath = path.join(
+          orchestrator.mediaCache.directory,
+          `export_bundle_${safeEp}.zip`
+        );
+        fs.writeFileSync(zipPath, buffer);
+        cachedExportZipMeta = { cacheKey, zipPath, fileName };
+      }
+
+      streamFileWithBoundedRanges(req, res, {
+        filePath: cachedExportZipMeta.zipPath,
+        mimeType: 'application/zip',
+        downloadFileName: cachedExportZipMeta.fileName,
+      });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : '导出后期剪映工程包失败',
@@ -527,20 +866,30 @@ async function startServer() {
   });
 
   app.get('/api/pipeline/media/:fileName', (req, res) => {
-    const resolved = orchestrator.mediaCache.resolveMediaFile(req.params.fileName);
+    const resolved = orchestrator.mediaCache.resolveMediaFile(
+      req.params.fileName
+    );
     if (!resolved) {
       res.status(404).json({ error: 'Media artifact not found' });
       return;
     }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (resolved.mimeType === 'image/svg+xml') {
-      res.setHeader(
-        'Content-Security-Policy',
-        "default-src 'none'; style-src 'unsafe-inline'"
-      );
-    }
-    res.setHeader('Content-Type', resolved.mimeType);
-    res.sendFile(resolved.filePath, { dotfiles: 'allow' });
+    const wantDownload =
+      req.query.download === '1' || req.query.download === 'true';
+    const rawCustomName =
+      typeof req.query.filename === 'string' ? req.query.filename.trim() : '';
+    const downloadFileName = wantDownload
+      ? rawCustomName || path.basename(resolved.filePath)
+      : null;
+
+    streamFileWithBoundedRanges(req, res, {
+      filePath: resolved.filePath,
+      mimeType: resolved.mimeType,
+      downloadFileName,
+      cspHeader:
+        resolved.mimeType === 'image/svg+xml'
+          ? "default-src 'none'; style-src 'unsafe-inline'"
+          : null,
+    });
   });
 
   const distPath = path.join(ROOT_DIR, 'dist');

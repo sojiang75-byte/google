@@ -1,9 +1,16 @@
 import {
   compileDialectPromptsForSegment,
+  deriveSceneContextForCharacters,
   groupShotsIntoMaterialSegments,
+  hasReverseTriggerNegativeClutter,
   rewriteNegativeToPositiveKeep,
+  sanitizeAffirmativeAssetLockText,
   type SegmentShotCompileInput,
 } from './promptDialects.ts';
+import {
+  computeEffectiveShotTrimWindow,
+  isSvgPlaceholderDataUrl,
+} from './shotGuardrails.ts';
 import type {
   AdapterProviderId,
   AssetLockCard,
@@ -166,6 +173,9 @@ export function computeSceneFingerprint(scene: SceneAsset): string {
       name: scene.name.trim(),
       lightingLock: scene.lightingLock.trim(),
       axisLock: scene.axisLock.trim(),
+      ...(scene.surfaceLock?.trim()
+        ? { surfaceLock: scene.surfaceLock.trim() }
+        : {}),
       refHead: scene.referenceImageDataUrl.slice(0, 256),
       refLen: scene.referenceImageDataUrl.length,
     })
@@ -180,6 +190,12 @@ export function computePropFingerprint(prop: PropAsset): string {
       name: prop.name.trim(),
       materialAndScale: prop.materialAndScale.trim(),
       defaultOwnerId: prop.defaultOwnerId,
+      ...(typeof prop.entryShotNumber === 'number'
+        ? { entryShotNumber: prop.entryShotNumber }
+        : {}),
+      ...(typeof prop.exitShotNumber === 'number'
+        ? { exitShotNumber: prop.exitShotNumber }
+        : {}),
       refHead: ref.slice(0, 256),
       refLen: ref.length,
     })
@@ -285,6 +301,56 @@ export function buildDefaultPropSvgDataUrl(
   return `data:image/svg+xml;base64,${utf8ToBase64(svg)}`;
 }
 
+const TABLETOP_SURFACE_RE =
+  /(台面|木面台|面台|柜台|桌面|桌前|餐桌|棋桌|茶几|吧台|木台)/;
+const NON_TABLE_ISOLATED_ZONE_RE =
+  /(面灶前|灶台前捞面|街口|巷口|雨巷|门外)/;
+
+function extractPropSearchTokens(prop: PropAsset): string[] {
+  const baseTokens = [
+    prop.name.trim(),
+    ...(prop.aliases ?? []).map((a) => a.trim()),
+    ...prop.name
+      .split(/[与和及、，,/\s·]+/)
+      .map((s) =>
+        s
+          .replace(/^(一沓|一张|一只|一部|一个|一碗|替活|老旧|泛黄旧折纸|折叠)/, '')
+          .trim()
+      ),
+  ];
+  if (prop.name.includes('纸钞') || prop.name.includes('纸币')) {
+    baseTokens.push('钞票', '纸钞');
+  }
+  return Array.from(new Set(baseTokens.filter((t) => t.length >= 2)));
+}
+
+function isPropWithinShotWindow(prop: PropAsset, shotNumber: number): boolean {
+  if (
+    typeof prop.entryShotNumber === 'number' &&
+    Number.isFinite(prop.entryShotNumber) &&
+    shotNumber < prop.entryShotNumber
+  ) {
+    return false;
+  }
+  if (
+    typeof prop.exitShotNumber === 'number' &&
+    Number.isFinite(prop.exitShotNumber) &&
+    shotNumber > prop.exitShotNumber
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function shotDirectlyMatchesProp(shot: PipelineShot, prop: PropAsset): boolean {
+  if (Array.isArray(shot.propIds) && shot.propIds.includes(prop.id)) {
+    return true;
+  }
+  const combinedShotText = `${shot.blocking} ${shot.actionDescription} ${shot.dialogue}`;
+  const tokens = extractPropSearchTokens(prop);
+  return tokens.some((tok) => combinedShotText.includes(tok));
+}
+
 export function resolveActivePropsForShot(
   shot: PipelineShot,
   lockCard: AssetLockCard
@@ -293,23 +359,101 @@ export function resolveActivePropsForShot(
   if (allProps.length === 0) return [];
 
   if (Array.isArray(shot.propIds)) {
+    if (shot.propIds.length === 0) return [];
     return shot.propIds
       .map((pid) => allProps.find((p) => p.id === pid))
-      .filter((p): p is PropAsset => Boolean(p));
+      .filter(
+        (p): p is PropAsset =>
+          p !== undefined && isPropWithinShotWindow(p, shot.shotNumber)
+      );
   }
 
-  const combinedShotText = `${shot.blocking} ${shot.actionDescription} ${shot.dialogue}`;
-  return allProps.filter((prop) => {
-    const tokens = [
-      prop.name.trim(),
-      ...(prop.aliases ?? []).map((a) => a.trim()),
-      ...prop.name
-        .split(/[与和及、，,/\s·]+/)
-        .map((s) => s.replace(/^(一沓|一张|一只|一部|一个|替活|老旧)/, '').trim()),
-    ].filter((t) => t.length >= 2);
+  return allProps.filter(
+    (prop) =>
+      isPropWithinShotWindow(prop, shot.shotNumber) &&
+      shotDirectlyMatchesProp(shot, prop)
+  );
+}
 
-    return tokens.some((tok) => combinedShotText.includes(tok));
-  });
+/**
+ * Stateful cross-shot tabletop & prop permanence resolver:
+ * 1) Never binds a prop before its chronological first-entry shot (`entryShotNumber` or earliest mention), preventing premature payoff props.
+ * 2) Automatically carries forward co-present tabletop props placed on the same scene's counter/tabletop in earlier shots
+ *    so existing tabletop items (e.g. an already-served porcelain noodle bowl next to an unfolded IOU note) never vanish or morph into random pots.
+ * 3) Respects explicit `shot.propIds = []` opt-out for isolated non-table beats (e.g. back-stove cooking or bare-counter wiping).
+ */
+export function resolveStatefulPropsForShot(
+  shot: PipelineShot,
+  episodeShots: PipelineShot[],
+  lockCard: AssetLockCard
+): PropAsset[] {
+  const allProps = Array.isArray(lockCard.props) ? lockCard.props : [];
+  if (allProps.length === 0) return [];
+  if (Array.isArray(shot.propIds) && shot.propIds.length === 0) {
+    return [];
+  }
+  if (!Array.isArray(episodeShots) || episodeShots.length <= 1) {
+    return resolveActivePropsForShot(shot, lockCard);
+  }
+
+  const sortedShots = [...episodeShots].sort(
+    (a, b) => a.shotNumber - b.shotNumber
+  );
+  const currentText = `${shot.blocking} ${shot.actionDescription}`;
+  const currentFramesTabletop =
+    TABLETOP_SURFACE_RE.test(currentText) &&
+    !NON_TABLE_ISOLATED_ZONE_RE.test(shot.blocking) &&
+    !shot.shotSize.includes('面部特写');
+
+  const resolved: PropAsset[] = [];
+
+  for (const prop of allProps) {
+    if (!isPropWithinShotWindow(prop, shot.shotNumber)) {
+      continue;
+    }
+
+    const earliestMentionShot = sortedShots.find((s) =>
+      shotDirectlyMatchesProp(s, prop)
+    );
+    const effectiveEntryShot =
+      typeof prop.entryShotNumber === 'number' &&
+      Number.isFinite(prop.entryShotNumber)
+        ? prop.entryShotNumber
+        : (earliestMentionShot?.shotNumber ?? Infinity);
+
+    if (shot.shotNumber < effectiveEntryShot) {
+      continue;
+    }
+
+    const explicitlyInShot =
+      Array.isArray(shot.propIds) && shot.propIds.includes(prop.id);
+    const directlyMentioned = shotDirectlyMatchesProp(shot, prop);
+
+    if (explicitlyInShot || directlyMentioned) {
+      resolved.push(prop);
+      continue;
+    }
+
+    if (currentFramesTabletop) {
+      const placedOnSameSceneTableEarlier = sortedShots.some(
+        (prev) =>
+          prev.sceneId === shot.sceneId &&
+          prev.shotNumber >= effectiveEntryShot &&
+          prev.shotNumber < shot.shotNumber &&
+          isPropWithinShotWindow(prop, prev.shotNumber) &&
+          !(Array.isArray(prev.propIds) && prev.propIds.length === 0) &&
+          TABLETOP_SURFACE_RE.test(
+            `${prev.blocking} ${prev.actionDescription}`
+          ) &&
+          shotDirectlyMatchesProp(prev, prop)
+      );
+      if (placedOnSameSceneTableEarlier) {
+        resolved.push(prop);
+      }
+    }
+  }
+
+  return resolved;
 }
 
 function countSpokenCharacters(dialogue: string): number {
@@ -416,15 +560,59 @@ export function evaluateStoryboardDiagnostics(
         suggestion: '内心独白镜头画面人物须保持嘴唇闭合，仅给眼神与手部微动作。',
       });
     }
+
+    const trimWin = computeEffectiveShotTrimWindow(shot);
+    if (trimWin.isTrimmed && trimWin.trimmedDurationSec < 2.2) {
+      diagnostics.push({
+        code: 'FLASH_CUT_OVER_TRIMMED',
+        severity: 'warning',
+        shotNumbers: [shot.shotNumber],
+        message: `第 #${shot.shotNumber} 镜精剪后净长仅 ${trimWin.trimmedDurationSec}s（过短闪切，易造成台词吞字或反应丢失）。`,
+        suggestion: '建议在母带面板点击「全集智能精剪 ($0)」或「自动修整分镜表」恢复至少 2.6s 完整反应与台词呼吸。',
+      });
+    }
+
+    if (
+      hasReverseTriggerNegativeClutter(shot.blocking) ||
+      hasReverseTriggerNegativeClutter(shot.actionDescription)
+    ) {
+      diagnostics.push({
+        code: 'REVERSE_TRIGGER_TABLETOP_NEGATIVES',
+        severity: 'warning',
+        shotNumbers: [shot.shotNumber],
+        message: `第 #${shot.shotNumber} 镜描述中含反向触发杂物否定词（如「严禁/绝无 + 筷筒/瓶罐/不锈钢锅」），视频模型注意力易凭空生成这些杂物。`,
+        suggestion: '点击「自动修整分镜表」一键剥离否定杂物名词，改为纯正向净空台面描述。',
+      });
+    }
   }
 
-  void lockCard;
+  const toxicScenes = lockCard.scenes.filter((sc) =>
+    hasReverseTriggerNegativeClutter(sc.surfaceLock)
+  );
+  const toxicProps = (lockCard.props ?? []).filter((pr) =>
+    hasReverseTriggerNegativeClutter(pr.materialAndScale)
+  );
+  if (toxicScenes.length > 0 || toxicProps.length > 0) {
+    const names = [
+      ...toxicScenes.map((s) => `场景「${s.name}」`),
+      ...toxicProps.map((p) => `道具「${p.name}」`),
+    ].join('、');
+    diagnostics.push({
+      code: 'REVERSE_TRIGGER_TABLETOP_NEGATIVES',
+      severity: 'warning',
+      shotNumbers: shots.slice(0, 3).map((s) => s.shotNumber),
+      message: `资产锁定卡（${names}）含有反向触发杂物否定词（如「严禁摆放筷筒/绝无不锈钢锅」），易诱发模型在桌面生成瓶罐锅具。`,
+      suggestion: '点击「自动修整分镜表」或在资产锁定卡点击「一键转为正向净空描述」即可彻底消除。',
+    });
+  }
+
   return diagnostics;
 }
 
 export interface CompileConsistencyOptions {
   promptDialect?: PromptDialectId;
   visualQualityTier?: VisualQualityTier;
+  episodeShots?: PipelineShot[];
 }
 
 export function compileShotConsistencyPayload(
@@ -445,7 +633,9 @@ export function compileShotConsistencyPayload(
     .filter((c): c is CharacterAsset => Boolean(c));
 
   const scene = lockCard.scenes.find((s) => s.id === shot.sceneId) ?? null;
-  const activeProps = resolveActivePropsForShot(shot, lockCard);
+  const activeProps = options?.episodeShots
+    ? resolveStatefulPropsForShot(shot, options.episodeShots, lockCard)
+    : resolveActivePropsForShot(shot, lockCard);
 
   // 2. Normalize aliases in blocking & action text so every shot uses identical canonical tag
   const normBlock = normalizeCharacterAliases(shot.blocking, lockCard.characters);
@@ -485,8 +675,27 @@ export function compileShotConsistencyPayload(
         imageDataUrl: char.referenceImageDataUrl,
         fingerprint: fp,
       });
+      if (
+        (providerId === 'minimax-h3' ||
+          (providerId === 'gemini-hybrid' &&
+            visualQualityTier === 'multimodal-pro')) &&
+        isSvgPlaceholderDataUrl(char.referenceImageDataUrl)
+      ) {
+        issues.push({
+          code: 'UNANCHORED_SVG_PLACEHOLDER',
+          severity: 'warning',
+          message: `角色「${char.tag}」当前为矢量示意板（非实拍位图），云端模型无法锁脸；请上传实拍定妆图，或运行流水线时由首镜实拍帧自动反哺锚定。`,
+        });
+      }
     }
   });
+
+  const omitWideSceneRefOnH3CloseUp =
+    providerId === 'minimax-h3' &&
+    activeCharacters.length > 0 &&
+    (shot.shotSize.includes('近景') ||
+      shot.shotSize.includes('特写') ||
+      (shot.cameraAngle.includes('过肩') && activeCharacters.length === 1));
 
   if (!scene) {
     issues.push({
@@ -494,7 +703,11 @@ export function compileShotConsistencyPayload(
       severity: 'warning',
       message: '当前镜头未绑定锁定卡中的场景资产，色温与主光方向可能与前后镜头脱节。',
     });
-  } else if (scene.referenceImageDataUrl && referenceSlots.length < MAX_IMAGE_SLOTS) {
+  } else if (
+    scene.referenceImageDataUrl &&
+    referenceSlots.length < MAX_IMAGE_SLOTS &&
+    !omitWideSceneRefOnH3CloseUp
+  ) {
     const slotIndex = referenceSlots.length + 1;
     const sFp = computeSceneFingerprint(scene);
     referenceSlots.push({
@@ -505,10 +718,25 @@ export function compileShotConsistencyPayload(
       imageDataUrl: scene.referenceImageDataUrl,
       fingerprint: sFp,
     });
+    if (
+      (providerId === 'minimax-h3' ||
+        (providerId === 'gemini-hybrid' &&
+          visualQualityTier === 'multimodal-pro')) &&
+      isSvgPlaceholderDataUrl(scene.referenceImageDataUrl)
+    ) {
+      issues.push({
+        code: 'UNANCHORED_SVG_PLACEHOLDER',
+        severity: 'warning',
+        message: `场景「${scene.name}」当前为矢量示意板（非实拍空镜图），建议上传实拍空镜参考图以防跨镜环境漂移。`,
+      });
+    }
   }
 
   activeProps.forEach((prop) => {
-    if (!prop.materialAndScale.trim()) {
+    const cleanPropSpec = sanitizeAffirmativeAssetLockText(
+      prop.materialAndScale
+    );
+    if (!cleanPropSpec) {
       issues.push({
         code: 'MISSING_PROP_SCALE',
         severity: 'warning',
@@ -522,7 +750,7 @@ export function compileShotConsistencyPayload(
         slotLabel: `@image${slotIndex}`,
         assetId: prop.id,
         assetType: 'prop',
-        roleInstruction: `@image${slotIndex} 为关键道具「${prop.name}」参考图（仅锁定形状、材质与实际尺寸「${prop.materialAndScale.trim() || '标准比例'}」，忽略白底背景）`,
+        roleInstruction: `@image${slotIndex} 为关键道具「${prop.name}」参考图（仅锁定形状、材质与实际尺寸「${cleanPropSpec || '标准比例'}」，忽略白底背景）`,
         imageDataUrl: prop.referenceImageDataUrl,
         fingerprint: pFp,
       });
@@ -557,6 +785,13 @@ export function compileShotConsistencyPayload(
     });
   }
 
+  const sceneCtx = deriveSceneContextForCharacters(
+    scene,
+    activeCharacters,
+    lockCard.characters
+  );
+  const cleanSurfaceText = sanitizeAffirmativeAssetLockText(scene?.surfaceLock);
+
   const propLockClause =
     activeProps.length > 0
       ? `；关键道具锁定（${activeProps
@@ -564,12 +799,19 @@ export function compileShotConsistencyPayload(
             const ownerTag = lockCard.characters.find(
               (c) => c.id === p.defaultOwnerId
             )?.tag;
-            return `${p.name}：${p.materialAndScale.trim() || '尺寸比例恒定'}${
+            const cleanSpec = sanitizeAffirmativeAssetLockText(
+              p.materialAndScale
+            );
+            return `${p.name}：${cleanSpec || '尺寸比例恒定'}${
               ownerTag ? `，归属${ownerTag}` : ''
             }，不忽大忽小、不无故换手或消失`;
           })
           .join('；')}）`
       : '';
+
+  const surfaceLockClause = cleanSurfaceText
+    ? `；台面与陈设锁（${cleanSurfaceText}）`
+    : '';
 
   // 6. Assemble 7-Layer deterministic prompts
   const layer1Ref =
@@ -577,11 +819,11 @@ export function compileShotConsistencyPayload(
       ? `【参考分工】${referenceSlots.map((s) => s.roleInstruction).join('；')}。`
       : '';
   const layer2StyleAndLight = `【画风与光位锁】${lockCard.globalStyleLock.trim()}；${
-    scene ? `${scene.name}，${scene.lightingLock.trim()}` : '自然统一主光照明'
+    scene ? `${scene.name}，${sceneCtx.effectiveLightingLock}` : '自然统一主光照明'
   }。`;
   const layer3Blocking = `【站位与轴线】${
-    scene?.axisLock ? `${scene.axisLock.trim()}；` : ''
-  }${normBlock.normalized.trim() || '主体位于视觉重心，空间方位锁定'}${propLockClause}。`;
+    sceneCtx.effectiveAxisLock ? `${sceneCtx.effectiveAxisLock}；` : ''
+  }${normBlock.normalized.trim() || '主体位于视觉重心，空间方位锁定'}${propLockClause}${surfaceLockClause}。`;
   const layer4Camera = `【镜头规格】${shot.shotSize}，${shot.cameraAngle}，${shot.focalLength}，画幅 ${lockCard.aspectRatio}。`;
   const layer5Action = `【表演调度】${normAction.normalized.trim() || '表情克制自然'}。`;
   const coStarCountClause =
@@ -590,7 +832,7 @@ export function compileShotConsistencyPayload(
       : '';
   const layer7Guard = `【一致性守恒】${coStarCountClause}人物服装严格锁定（${
     activeCharacters.map((c) => `${c.tag}：${c.wardrobeLock}`).join('；') || '延续上一镜'
-  }）${propLockClause}；${lockCard.negativeGuardLock.trim()}。`;
+  }）${propLockClause}${surfaceLockClause}；${lockCard.negativeGuardLock.trim()}。`;
 
   const compiledImagePrompt = [
     layer1Ref,
@@ -677,13 +919,14 @@ export function compileShotConsistencyPayload(
   const compiledTtsText = hasDialogue ? shot.dialogue.trim() : '';
 
   // 7. Compute fine-grained per-stage content hashes:
-  // - Only include visualQualityTier when gemini-hybrid switches to 'multimodal-pro', preserving 100% cache hits on existing draft/offline runs!
   const tierSalt =
-    providerId === 'gemini-hybrid' && visualQualityTier === 'multimodal-pro'
+    (providerId === 'gemini-hybrid' || providerId === 'minimax-h3') &&
+    visualQualityTier === 'multimodal-pro'
       ? { visualQualityTier: 'multimodal-pro' as const }
       : {};
   const dialectSalt =
     (providerId === 'custom-http' ||
+      providerId === 'minimax-h3' ||
       (providerId === 'gemini-hybrid' &&
         visualQualityTier === 'multimodal-pro')) &&
     activeDialect !== 'universal-7layer'
@@ -763,13 +1006,14 @@ export function compileEpisodeMaterialSegments(
       const compiled = compileShotConsistencyPayload(
         shot,
         lockCard,
-        'offline-simulator'
+        'offline-simulator',
+        { episodeShots: shots }
       );
       const activeCharacters = shot.characterIds
         .map((cid) => lockCard.characters.find((c) => c.id === cid))
         .filter((c): c is CharacterAsset => Boolean(c));
       const scene = lockCard.scenes.find((s) => s.id === shot.sceneId) ?? null;
-      const activeProps = resolveActivePropsForShot(shot, lockCard);
+      const activeProps = resolveStatefulPropsForShot(shot, shots, lockCard);
       const speaker =
         lockCard.characters.find((c) => c.id === shot.speakerCharacterId) ??
         activeCharacters[0] ??

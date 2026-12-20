@@ -11,6 +11,7 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Wand2,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import type { EpisodeCostSummary } from '../pipeline/cacheAndCost';
 import { formatNextEpisodeTitle, inferEpisodeNumber } from '../pipeline/continuityHandoff';
 import type { ShotRerunMode } from '../pipeline/orchestrator';
 import { PROMPT_DIALECT_LABELS } from '../pipeline/promptDialects';
+import { computeEffectiveShotTrimWindow } from '../pipeline/shotGuardrails';
 import type {
   AdapterProviderId,
   AssetLockCard,
@@ -35,6 +37,7 @@ import type {
   StoryboardDiagnosticIssue,
   VisualQualityTier,
 } from '../pipeline/types';
+import { triggerIframeSafeDownload } from '../utils/chunkedMediaDownload';
 import { PipelineEpisodePlayer } from './PipelineEpisodePlayer';
 import { PipelineLockCardPanel } from './PipelineLockCardPanel';
 import { PipelineShotDrawer } from './PipelineShotDrawer';
@@ -108,6 +111,12 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
   const [nextEpTitleDraft, setNextEpTitleDraft] = useState('');
   const [nextEpScriptDraft, setNextEpScriptDraft] = useState('');
   const [creatingEpisode, setCreatingEpisode] = useState(false);
+  const [glmDirectorHint, setGlmDirectorHint] = useState('');
+  const [glmGeneratingMode, setGlmGeneratingMode] = useState<
+    'continue-next' | 'expand-or-polish' | null
+  >(null);
+  const [glmHookFeedback, setGlmHookFeedback] = useState<string | null>(null);
+  const [fixingStoryboard, setFixingStoryboard] = useState(false);
 
   const fetchSnapshot = useCallback(async () => {
     const res = await fetch('/api/pipeline/project');
@@ -237,6 +246,53 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
     }
   };
 
+  const handleGenerateScriptWithGlm = async (
+    mode: 'continue-next' | 'expand-or-polish'
+  ) => {
+    setActionError(null);
+    setGlmHookFeedback(null);
+    setGlmGeneratingMode(mode);
+    try {
+      const res = await fetch('/api/pipeline/llm/generate-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          premiseOrDraft:
+            mode === 'continue-next' ? nextEpScriptDraft : scriptDraft,
+          directorHint: glmDirectorHint,
+        }),
+      });
+      const json = (await res.json()) as {
+        episodeTitle?: string;
+        scriptText?: string;
+        hookSummary?: string;
+        modelId?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || `GLM-5.4 剧本生成失败 (${res.status})`);
+      }
+      if (mode === 'continue-next') {
+        if (json.episodeTitle) setNextEpTitleDraft(json.episodeTitle);
+        if (json.scriptText) setNextEpScriptDraft(json.scriptText);
+      } else if (json.scriptText) {
+        setScriptDraft(json.scriptText);
+      }
+      setGlmHookFeedback(
+        `GLM-5.4（${json.modelId ?? 'zai-org/GLM-5.4'}）已完成创作：${
+          json.hookSummary ?? '前 3 秒钩子与集尾卡点已就位'
+        }`
+      );
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : '调用 GLM-5.4 智能编剧失败'
+      );
+    } finally {
+      setGlmGeneratingMode(null);
+    }
+  };
+
   const handleStartRun = async (forceAll = false) => {
     try {
       await postApi('/api/pipeline/run', { forceAll });
@@ -257,13 +313,63 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
 
   const handleSubmitShotUpdate = async (
     shotId: string,
-    patch: Partial<PipelineShot>,
+    patch: Omit<Partial<PipelineShot>, 'trimStartSec' | 'trimEndSec'> & {
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
+    },
     rerunMode: ShotRerunMode
   ) => {
     await postApi(`/api/pipeline/shots/${encodeURIComponent(shotId)}`, {
       patch,
       rerunMode,
     });
+  };
+
+  const handleAutoFixStoryboard = async () => {
+    setFixingStoryboard(true);
+    try {
+      await postApi('/api/pipeline/fix-storyboard');
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : '自动修整分镜表失败'
+      );
+    } finally {
+      setFixingStoryboard(false);
+    }
+  };
+
+  const handleAutoTrimShot = async (shotId: string): Promise<string | void> => {
+    setActionError(null);
+    const res = await fetch(
+      `/api/pipeline/shots/${encodeURIComponent(shotId)}/auto-trim`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      }
+    );
+    const data = (await res.json()) as ProjectSnapshotResponse & {
+      error?: string;
+      trimReason?: string;
+    };
+    if (!res.ok) {
+      throw new Error(data.error || `智能精剪失败 (${res.status})`);
+    }
+    setSnapshot(data);
+    return data.trimReason;
+  };
+
+  const handlePromoteShotAnchor = async (params: {
+    shotId: string;
+    targetType: 'character' | 'scene' | 'prop';
+    targetId: string;
+  }) => {
+    await postApi(
+      `/api/pipeline/shots/${encodeURIComponent(params.shotId)}/promote-anchor`,
+      {
+        targetType: params.targetType,
+        targetId: params.targetId,
+      }
+    );
   };
 
   const handleSelectVersion = async (
@@ -291,6 +397,26 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
     } catch (err) {
       setActionError(
         err instanceof Error ? err.message : '应用母带调色与混音失败'
+      );
+    }
+  };
+
+  const handleAutoTrimAllShots = async () => {
+    try {
+      await postApi('/api/pipeline/auto-trim-all');
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : '全集智能精剪失败'
+      );
+    }
+  };
+
+  const handleResetAllShotTrims = async () => {
+    try {
+      await postApi('/api/pipeline/reset-trims');
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : '恢复全集原片时长失败'
       );
     }
   };
@@ -450,7 +576,14 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
     (completedShotsCount > 0 && completedShotsCount < shots.length) ||
     failedStagesCount > 0;
 
-  const totalPlannedSec = shots.reduce((sum, s) => sum + s.durationSec, 0);
+  const totalPlannedSec = Number(
+    shots
+      .reduce(
+        (sum, s) => sum + computeEffectiveShotTrimWindow(s).trimmedDurationSec,
+        0
+      )
+      .toFixed(1)
+  );
   const activeEditingShot =
     shots.find((s) => s.id === editingShotId) ?? null;
 
@@ -629,22 +762,44 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                   className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-slate-400"
                 />
               </div>
-              <div className="lg:col-span-8">
-                <label
-                  htmlFor="next-episode-script"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  下一集分场剧本（选填，留空则自动接住本集尾钩生成开场剧本）
-                </label>
+              <div className="lg:col-span-8 space-y-1.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <label
+                    htmlFor="next-episode-script"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    下一集分场剧本（选填，也可一键调用 GLM-5.4 按四本小账智能续写）
+                  </label>
+                  <button
+                    type="button"
+                    disabled={creatingEpisode || glmGeneratingMode !== null}
+                    onClick={() =>
+                      void handleGenerateScriptWithGlm('continue-next')
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>
+                      {glmGeneratingMode === 'continue-next'
+                        ? 'GLM-5.4 正在续写下一集...'
+                        : 'GLM-5.4 按四本小账智能续写'}
+                    </span>
+                  </button>
+                </div>
                 <textarea
                   id="next-episode-script"
-                  rows={3}
-                  disabled={creatingEpisode}
-                  placeholder="例如：# 老何家餐桌 · 晨&#10;阿兰追问小周：“你到底瞒了我什么？”"
+                  rows={4}
+                  disabled={creatingEpisode || glmGeneratingMode !== null}
+                  placeholder="例如：# 老何家餐桌 · 晨&#10;阿兰追问小周：“你到底瞒了我什么？”（或直接点击右上方 GLM-5.4 按四本小账智能续写）"
                   value={nextEpScriptDraft}
                   onChange={(e) => setNextEpScriptDraft(e.target.value)}
                   className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-slate-400"
                 />
+                {glmHookFeedback && createNextOpen && (
+                  <div className="text-xs text-emerald-800">
+                    {glmHookFeedback}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -955,11 +1110,16 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                 id="pipeline-provider"
                 disabled={project.isRunning}
                 value={config.providerId}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextProvider = e.target.value as AdapterProviderId;
                   void handleUpdateConfig({
-                    providerId: e.target.value as AdapterProviderId,
-                  })
-                }
+                    providerId: nextProvider,
+                    ...(nextProvider === 'minimax-h3' &&
+                    activePromptDialect === 'universal-7layer'
+                      ? { promptDialect: 'h3-official' as PromptDialectId }
+                      : {}),
+                  });
+                }}
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
               >
                 <option value="offline-simulator">
@@ -967,6 +1127,9 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                 </option>
                 <option value="gemini-hybrid">
                   Gemini 混合云端引擎（多模态锁脸出片 + 真实角色配音）
+                </option>
+                <option value="minimax-h3">
+                  MiniMax H3 云端视频引擎（ai&amp; · MiniMaxH3 真视频直出）
                 </option>
                 <option value="custom-http">
                   自定义 HTTP 工作流网关（RunningHub / ComfyUI）
@@ -1233,7 +1396,11 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
               </label>
               <button
                 type="button"
-                disabled={project.isRunning || parsingScript}
+                disabled={
+                  project.isRunning ||
+                  parsingScript ||
+                  glmGeneratingMode !== null
+                }
                 onClick={() => void handleParseScript()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
               >
@@ -1245,10 +1412,56 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                 </span>
               </button>
             </div>
+
+            {/* Nebius GLM-5.4 Screenwriter Assist Row */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                id="glm-director-hint"
+                type="text"
+                aria-label="GLM-5.4 编剧扩写或润色指令"
+                disabled={
+                  project.isRunning ||
+                  parsingScript ||
+                  glmGeneratingMode !== null
+                }
+                placeholder="选填导演创作要求（例如：强化前 3 秒身份破绽压迫感，集尾停在手机来电反转）"
+                value={glmDirectorHint}
+                onChange={(e) => setGlmDirectorHint(e.target.value)}
+                className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:border-slate-400"
+              />
+              <button
+                type="button"
+                disabled={
+                  project.isRunning ||
+                  parsingScript ||
+                  glmGeneratingMode !== null
+                }
+                onClick={() =>
+                  void handleGenerateScriptWithGlm('expand-or-polish')
+                }
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>
+                  {glmGeneratingMode === 'expand-or-polish'
+                    ? 'GLM-5.4 正在扩写润色...'
+                    : 'GLM-5.4 扩写 / 润色本集剧本'}
+                </span>
+              </button>
+            </div>
+
+            {glmHookFeedback && scriptOpen && (
+              <div className="text-xs text-emerald-800">{glmHookFeedback}</div>
+            )}
+
             <textarea
               id="episode-script-input"
               rows={6}
-              disabled={project.isRunning || parsingScript}
+              disabled={
+                project.isRunning ||
+                parsingScript ||
+                glmGeneratingMode !== null
+              }
               value={scriptDraft}
               onChange={(e) => setScriptDraft(e.target.value)}
               className="w-full p-3 text-xs leading-relaxed bg-white border border-slate-200 rounded-md focus:outline-none focus:border-slate-400"
@@ -1263,6 +1476,22 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
           </span>
         </div>
       </section>
+
+      {/* Master Episode Player surfaced right above-the-fold as soon as a rendered MP4 is ready */}
+      {Boolean(project.synthesis?.ffmpegRenderedMp4Url) && (
+        <PipelineEpisodePlayer
+          episodeTitle={lockCard.episodeTitle}
+          aspectRatio={lockCard.aspectRatio}
+          synthesis={project.synthesis}
+          postProduction={config.postProduction}
+          ledger={project.ledger}
+          costSummary={costSummary}
+          isPipelineRunning={project.isRunning}
+          onApplyPostProduction={handleApplyPostProduction}
+          onAutoTrimAllShots={handleAutoTrimAllShots}
+          onResetAllShotTrims={handleResetAllShotTrims}
+        />
+      )}
 
       {/* 3. Asset Lock Card Panel (P0 Character, Wardrobe & Scene Consistency) */}
       <PipelineLockCardPanel
@@ -1331,17 +1560,47 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
         <div className="px-5 py-3 bg-slate-50/70 space-y-2">
           {storyboardDiagnostics.length === 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-emerald-700">
-                分镜师七条规则自检通过
-              </span>
-              <span className="text-slate-500">
-                无连续 3 镜同景别 · 单镜台词长度与 10s 时长上限均合规 · 开口对白镜头均已锁定机位
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-emerald-700">
+                  分镜师七条防乱铁律自检通过
+                </span>
+                <span className="text-slate-500">
+                  无连续 3 镜同景别 · 单镜 ≤10s 防尾帧僵立 · 特写单人隔离防抢嘴 · 开口对白均锁死机位
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={project.isRunning || fixingStoryboard}
+                onClick={() => void handleAutoFixStoryboard()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                <span>
+                  {fixingStoryboard
+                    ? '正在修整分镜...'
+                    : '一键按短剧铁律自动修整分镜'}
+                </span>
+              </button>
             </div>
           ) : (
             <div className="space-y-2">
-              <div className="text-xs font-semibold text-amber-800 tabular-nums">
-                分镜师规则体检发现 {storyboardDiagnostics.length} 项可优化节奏点
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-amber-800 tabular-nums">
+                  分镜师规则体检发现 {storyboardDiagnostics.length} 项可优化节奏点
+                </div>
+                <button
+                  type="button"
+                  disabled={project.isRunning || fixingStoryboard}
+                  onClick={() => void handleAutoFixStoryboard()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  <span>
+                    {fixingStoryboard
+                      ? '正在修整分镜...'
+                      : '一键按短剧铁律自动修整分镜'}
+                  </span>
+                </button>
               </div>
               <div className="divide-y divide-slate-200/80">
                 {storyboardDiagnostics.map((diag, idx) => {
@@ -1400,6 +1659,13 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
               );
 
               const thumbBroken = Boolean(brokenThumbs[shot.id]);
+              const trimWin = computeEffectiveShotTrimWindow(shot);
+              const posterUrl =
+                activeImgVer?.mediaUrl &&
+                activeImgVer.mimeType !== 'image/svg+xml' &&
+                !thumbBroken
+                  ? activeImgVer.mediaUrl
+                  : undefined;
               const refText = compiled
                 ? compiled.referenceSlots
                     .map((r) => `${r.slotLabel}:${r.assetId}`)
@@ -1413,10 +1679,22 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                   key={shot.id}
                   className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start hover:bg-slate-50/40 transition-colors"
                 >
-                  {/* Keyframe Visual Preview */}
+                  {/* Inline Video or Keyframe Visual Preview */}
                   <div className="lg:col-span-2">
-                    <div className="w-full aspect-[16/10] lg:aspect-[3/4] bg-slate-900 rounded-md overflow-hidden flex items-center justify-center">
-                      {activeImgVer?.mediaUrl && !thumbBroken ? (
+                    <div className="w-full aspect-[16/10] lg:aspect-[3/4] bg-slate-950 rounded-md overflow-hidden flex items-center justify-center">
+                      {activeVidVer?.mediaUrl &&
+                      activeVidVer.mimeType === 'video/mp4' ? (
+                        <video
+                          key={activeVidVer.mediaUrl}
+                          src={activeVidVer.mediaUrl}
+                          poster={posterUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          aria-label={`第 ${shot.shotNumber} 镜视频预览`}
+                          className="w-full h-full object-contain"
+                        />
+                      ) : activeImgVer?.mediaUrl && !thumbBroken ? (
                         <img
                           src={activeImgVer.mediaUrl}
                           alt={`第 ${shot.shotNumber} 镜首帧构图`}
@@ -1435,7 +1713,7 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                             SHOT #{String(shot.shotNumber).padStart(2, '0')}
                           </div>
                           <div className="text-[11px] text-slate-400 mt-1">
-                            {shot.shotSize} · {shot.durationSec}s
+                            {shot.shotSize} · {trimWin.trimmedDurationSec}s
                           </div>
                         </div>
                       )}
@@ -1460,7 +1738,11 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                       <span>{shot.cameraMovement}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono">
-                        {shot.focalLength} / {shot.durationSec}s / Seed {shot.seed}
+                        {shot.focalLength} /{' '}
+                        {trimWin.isTrimmed
+                          ? `精剪 ${trimWin.trimmedDurationSec}s (原 ${shot.durationSec}s)`
+                          : `${shot.durationSec}s`}{' '}
+                        / Seed {shot.seed}
                       </span>
                     </div>
 
@@ -1552,28 +1834,47 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
                       );
                     })}
 
-                    {activeTtsVer?.mediaUrl && shot.dialogue.trim() && (
-                      <div className="pt-1">
-                        <audio
-                          controls
-                          preload="none"
-                          src={activeTtsVer.mediaUrl}
-                          aria-label={`第 ${shot.shotNumber} 镜角色配音试听`}
-                          className="w-full h-7"
-                        />
-                      </div>
-                    )}
+                    {activeTtsVer?.mediaUrl &&
+                      shot.dialogue.trim() &&
+                      !activeTtsVer.summary?.includes('母带直通保留原声') && (
+                        <div className="pt-1">
+                          <audio
+                            controls
+                            preload="none"
+                            src={activeTtsVer.mediaUrl}
+                            aria-label={`第 ${shot.shotNumber} 镜角色配音试听`}
+                            className="w-full h-7"
+                          />
+                        </div>
+                      )}
 
                     {activeVidVer?.mediaUrl && (
                       <div className="pt-0.5">
-                        <a
-                          href={activeVidVer.mediaUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline"
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const dlName = `shot_${String(
+                              shot.shotNumber
+                            ).padStart(2, '0')}_${shot.durationSec}s.mp4`;
+                            void triggerIframeSafeDownload(
+                              `${activeVidVer.mediaUrl}?download=1&filename=${encodeURIComponent(
+                                dlName
+                              )}`,
+                              dlName,
+                              activeVidVer.mimeType || 'video/mp4'
+                            ).catch((err) => {
+                              setActionError(
+                                err instanceof Error
+                                  ? err.message
+                                  : '下载单镜视频失败'
+                              );
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-950 underline cursor-pointer"
                         >
-                          查看单镜视频文件 ({shot.durationSec}s)
-                        </a>
+                          <Download className="h-3 w-3" />
+                          <span>下载第 {shot.shotNumber} 镜视频 ({shot.durationSec}s)</span>
+                        </button>
                       </div>
                     )}
                   </div>
@@ -1728,21 +2029,26 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
         )}
       </section>
 
-      {/* 5. Episode Synthesis Player, Post-Production Mastering, SRT/JSON Deliverables & Cost Ledger */}
-      <PipelineEpisodePlayer
-        episodeTitle={lockCard.episodeTitle}
-        aspectRatio={lockCard.aspectRatio}
-        synthesis={project.synthesis}
-        postProduction={config.postProduction}
-        ledger={project.ledger}
-        costSummary={costSummary}
-        isPipelineRunning={project.isRunning}
-        onApplyPostProduction={handleApplyPostProduction}
-      />
+      {/* 5. Episode Synthesis Player (shown at bottom only before an MP4 is synthesized) */}
+      {!project.synthesis?.ffmpegRenderedMp4Url && (
+        <PipelineEpisodePlayer
+          episodeTitle={lockCard.episodeTitle}
+          aspectRatio={lockCard.aspectRatio}
+          synthesis={project.synthesis}
+          postProduction={config.postProduction}
+          ledger={project.ledger}
+          costSummary={costSummary}
+          isPipelineRunning={project.isRunning}
+          onApplyPostProduction={handleApplyPostProduction}
+          onAutoTrimAllShots={handleAutoTrimAllShots}
+          onResetAllShotTrims={handleResetAllShotTrims}
+        />
+      )}
 
       {/* 6. Single-Shot Refinement & Incremental Redo Slide-Over Drawer */}
       <PipelineShotDrawer
         shot={activeEditingShot}
+        episodeShots={shots}
         lockCard={lockCard}
         providerId={config.providerId}
         promptDialect={activePromptDialect}
@@ -1752,6 +2058,8 @@ export const PipelineStudioView: React.FC<PipelineStudioViewProps> = ({
         onSubmitShotUpdate={handleSubmitShotUpdate}
         onSelectVersion={handleSelectVersion}
         onSaveLockCard={handleSaveLockCard}
+        onAutoTrimShot={handleAutoTrimShot}
+        onPromoteFrameToAnchor={handlePromoteShotAnchor}
       />
     </div>
   );

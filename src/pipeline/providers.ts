@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -7,10 +8,13 @@ import {
   PipelinePermanentError,
   PipelineTransientError,
 } from './retryAndState.ts';
+import { parseScriptWithNebiusGlm } from './nebiusGlmClient.ts';
+import { enforceShortDramaShotGuardrails } from './shotGuardrails.ts';
 import type {
   AdapterProviderId,
   AssetLockCard,
   CompiledConsistencyPayload,
+  DialogueDeliveryMode,
   PipelineShot,
   PromptDialectId,
   ReferenceBindingSlot,
@@ -22,7 +26,9 @@ const execFileAsync = promisify(execFile);
 export interface ParsedShotDraft {
   sceneId: string;
   characterIds: string[];
+  propIds?: string[];
   speakerCharacterId: string | null;
+  deliveryMode?: DialogueDeliveryMode;
   shotSize: string;
   cameraAngle: string;
   cameraMovement: string;
@@ -867,7 +873,7 @@ export class GeminiHybridProvider implements MediaPipelineProvider {
       return found?.id ?? fallback;
     };
 
-    return parsed.map((d) => {
+    const mapped = parsed.map((d) => {
       const normalizedChars = Array.from(
         new Set(
           (Array.isArray(d.characterIds) ? d.characterIds : [])
@@ -889,10 +895,33 @@ export class GeminiHybridProvider implements MediaPipelineProvider {
         ? Math.ceil(cleanDialogue.length / 3.2) + 1
         : 3;
 
+      const normalizedProps = Array.isArray(d.propIds)
+        ? Array.from(
+            new Set(
+              d.propIds
+                .map((pid) => {
+                  const trimmed = String(pid ?? '').trim();
+                  if (!trimmed) return null;
+                  const found = lockCard.props.find(
+                    (p) =>
+                      p.id === trimmed ||
+                      trimmed.includes(p.id) ||
+                      p.name.includes(trimmed) ||
+                      trimmed.includes(p.name)
+                  );
+                  return found?.id ?? null;
+                })
+                .filter((pid): pid is string => Boolean(pid))
+            )
+          )
+        : undefined;
+
       return {
         sceneId: resolveSceneId(d.sceneId),
         characterIds: finalCharIds,
+        ...(normalizedProps !== undefined ? { propIds: normalizedProps } : {}),
         speakerCharacterId: resolvedSpeaker,
+        ...(d.deliveryMode ? { deliveryMode: d.deliveryMode } : {}),
         shotSize: (d.shotSize || '中景').trim(),
         cameraAngle: (d.cameraAngle || '平视机位').trim(),
         cameraMovement: cleanDialogue
@@ -908,6 +937,7 @@ export class GeminiHybridProvider implements MediaPipelineProvider {
         ),
       };
     });
+    return enforceShortDramaShotGuardrails(mapped, lockCard).shots;
   }
 
   public async generateKeyframeImage(
@@ -1426,10 +1456,858 @@ export class CustomHttpWorkflowProvider implements MediaPipelineProvider {
   }
 }
 
+export interface MiniMaxH3TransportOverride {
+  apiKey?: string;
+  baseUrl?: string;
+  modelId?: string;
+  pollIntervalMs?: number;
+  maxPollDurationMs?: number;
+  fetchFn?: typeof fetch;
+}
+
+interface AiandVideoJobResponse {
+  id: string;
+  object?: string;
+  model?: string;
+  serving_tier?: 'quality' | 'fast' | null;
+  seconds?: number;
+  status: string;
+  error?: { code?: string; message?: string } | null;
+  cost?: string | null;
+  currency?: 'usd' | 'jpy' | string | null;
+}
+
+const SAFE_REMOTE_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/;
+const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._/-]{2,120}$/;
+const uploadedAiandVisionFileCache = new Map<string, string>();
+
+function isPrivateOrLocalHostname(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.internal') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.startsWith('127.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80')
+  );
+}
+
+export function resolveSafeAiandBaseUrl(rawBaseUrl?: string | null): string {
+  const candidate = (
+    rawBaseUrl ??
+    process.env.AIAND_API_BASE_URL ??
+    process.env.MINIMAX_VIDEO_BASE_URL ??
+    'https://api.aiand.com/v1'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new PipelinePermanentError('MiniMax H3 视频服务 Base URL 格式无效', 400);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new PipelinePermanentError(
+      'MiniMax H3 视频服务 Base URL 必须使用 HTTPS 协议',
+      400
+    );
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    throw new PipelinePermanentError(
+      '出于安全隔离策略，视频服务 Base URL 不允许指向本地或内网地址',
+      400
+    );
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function resolveMiniMaxH3ModelId(rawModel?: string | null): string {
+  const candidate = (
+    rawModel ??
+    process.env.AIAND_VIDEO_MODEL ??
+    process.env.MINIMAX_VIDEO_MODEL ??
+    ''
+  ).trim();
+  const normalized = candidate.toLowerCase();
+  if (
+    !normalized ||
+    normalized === 'minimaxh3' ||
+    normalized === 'minimax-h3' ||
+    normalized === 'minimax_h3' ||
+    normalized === 'minimaxai/minimax-h3'
+  ) {
+    return 'minimaxai/minimax-h3';
+  }
+  if (
+    normalized === 'minimaxh3-fast' ||
+    normalized === 'minimax-h3-fast' ||
+    normalized === 'minimax_h3_fast' ||
+    normalized === 'minimaxai/minimax-h3-fast'
+  ) {
+    return 'minimaxai/minimax-h3-fast';
+  }
+  if (!SAFE_MODEL_ID_RE.test(candidate)) {
+    throw new PipelinePermanentError('无效的 MiniMax 视频模型名称配置', 400);
+  }
+  return candidate;
+}
+
+export function buildMiniMaxH3VideoPrompt(
+  ctx: MediaGenerationContext,
+  conditioningMode: 'first_frame' | 'references' | 'text' = 'references'
+): string {
+  const cleanDialogue = (ctx.shot.dialogue ?? '').trim();
+  const deliveryMode = ctx.shot.deliveryMode ?? 'spoken';
+
+  if (conditioningMode === 'references') {
+    const preferH3Dialect =
+      !ctx.promptDialect || ctx.promptDialect === 'universal-7layer';
+    const basePrompt = (
+      preferH3Dialect
+        ? ctx.compiled.dialectPrompts?.['h3-official'] ||
+          ctx.compiled.compiledVideoPrompt
+        : ctx.compiled.compiledVideoPrompt
+    ).trim();
+
+    const withDialogueTag =
+      cleanDialogue &&
+      deliveryMode === 'spoken' &&
+      !basePrompt.includes('<d>')
+        ? `${basePrompt} Spoken dialogue: <d>[Chinese] ${cleanDialogue}</d>`
+        : basePrompt;
+
+    return withDialogueTag.slice(0, 7000);
+  }
+
+  const scene = ctx.lockCard.scenes.find((s) => s.id === ctx.shot.sceneId);
+  const appearingChars = ctx.shot.characterIds
+    .map((cid) => ctx.lockCard.characters.find((c) => c.id === cid))
+    .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+  const charDescriptions =
+    appearingChars.length > 0
+      ? appearingChars
+          .map(
+            (c) =>
+              `${c.tag}（${c.appearanceNote}，固定服装：${c.wardrobeLock}）`
+          )
+          .join('；')
+      : '主视角电影实拍人物';
+
+  const coStars = appearingChars.filter(
+    (c) => c.id !== ctx.shot.speakerCharacterId
+  );
+  let dialogueClause = '无对白镜头，画面内人物嘴唇自然闭合不说话。';
+  if (cleanDialogue && deliveryMode === 'spoken') {
+    const speakerTag =
+      ctx.compiled.speakerTag || appearingChars[0]?.tag || '说话角色';
+    const coStarMute =
+      coStars.length > 0
+        ? `同框角色${coStars.map((c) => c.tag).join('、')}全程紧闭双唇专注倾听不张嘴；`
+        : '';
+    dialogueClause = `${coStarMute}仅${speakerTag}口型自然同步说出中文台词：<d>[Chinese] ${cleanDialogue}</d>`;
+  } else if (
+    cleanDialogue &&
+    (deliveryMode === 'inner_monologue' || deliveryMode === 'offscreen')
+  ) {
+    dialogueClause =
+      '内心独白/画外音镜头，画面内所有人物全程紧闭双唇不张嘴，仅以眼神与微表情传递情绪。';
+  }
+
+  const firstFrameNote =
+    conditioningMode === 'first_frame'
+      ? '严格延续首帧参考图的人物五官、服装材质、机位构图与空间主光；'
+      : '';
+
+  const positiveKeep =
+    ctx.compiled.positiveKeepClause ||
+    '真人电影实拍质感，肤色与毛孔自然，曝光恒定，单画面完整构图，严禁出现任何字幕、水印或分栏拼图';
+
+  const activeProps = (ctx.lockCard.props ?? []).filter((p) =>
+    ctx.compiled.activePropIds.includes(p.id)
+  );
+  const tabletopGuard =
+    activeProps.length > 0
+      ? `台面与道具守恒：台面仅保留锁定道具（${activeProps
+          .map((p) => `${p.name}：${p.materialAndScale}`)
+          .join('；')}）${scene?.surfaceLock?.trim() ? `，${scene.surfaceLock.trim()}` : ''}，严禁凭空变换锅碗容器或添加未锁定的筷筒瓶罐。`
+      : scene?.surfaceLock?.trim()
+        ? `台面与陈设守恒：${scene.surfaceLock.trim()}。`
+        : '';
+
+  const selfContainedPrompt = [
+    `${ctx.lockCard.globalStyleLock}，${ctx.lockCard.aspectRatio} 电影实拍短剧单镜头。`,
+    firstFrameNote,
+    scene
+      ? `场景：${scene.name}（光影锁定：${scene.lightingLock}；轴线规则：${scene.axisLock}）。`
+      : '',
+    tabletopGuard,
+    `出镜人物锁定：${charDescriptions}。`,
+    `摄影机位与运镜：${ctx.shot.shotSize}，${ctx.shot.cameraAngle}，${ctx.shot.focalLength} 镜头，${ctx.shot.cameraMovement}。`,
+    `站位与动作微表情：${ctx.compiled.normalizedBlocking}；${ctx.compiled.normalizedAction}。`,
+    dialogueClause,
+    `画质守恒：${positiveKeep}。`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return selfContainedPrompt.slice(0, 7000);
+}
+
+async function parseUpstreamErrorDetail(res: Response): Promise<{
+  code: string;
+  message: string;
+}> {
+  try {
+    const text = await res.text();
+    const parsed = JSON.parse(text) as {
+      error?: { code?: string; message?: string } | string;
+      message?: string;
+    };
+    if (parsed && typeof parsed.error === 'object' && parsed.error) {
+      return {
+        code: String(parsed.error.code ?? ''),
+        message: String(parsed.error.message ?? `HTTP ${res.status}`),
+      };
+    }
+    if (typeof parsed?.error === 'string') {
+      return { code: '', message: parsed.error };
+    }
+    if (typeof parsed?.message === 'string') {
+      return { code: '', message: parsed.message };
+    }
+    return { code: '', message: text.slice(0, 240) || `HTTP ${res.status}` };
+  } catch {
+    return { code: '', message: `HTTP ${res.status}` };
+  }
+}
+
+export class MiniMaxH3Provider implements MediaPipelineProvider {
+  public readonly id: AdapterProviderId = 'minimax-h3';
+  private readonly offlineFallback = new OfflineSimulatorProvider();
+  private readonly geminiHelper = new GeminiHybridProvider();
+  private readonly transportOverride?: MiniMaxH3TransportOverride;
+
+  constructor(transportOverride?: MiniMaxH3TransportOverride) {
+    this.transportOverride = transportOverride;
+  }
+
+  private getApiKey(): string {
+    const key = (
+      this.transportOverride?.apiKey ??
+      process.env.AIAND_API_KEY ??
+      process.env.MINIMAX_VIDEO_API_KEY ??
+      ''
+    ).trim();
+    if (!key) {
+      throw new PipelinePermanentError(
+        '未检测到服务端 AIAND_API_KEY，请在右上角 Settings > Secrets 面板中添加 AIAND_API_KEY 后再启动 MiniMax H3 视频生成。',
+        401
+      );
+    }
+    return key;
+  }
+
+  private getFetch(): typeof fetch {
+    return this.transportOverride?.fetchFn ?? fetch;
+  }
+
+  public async parseScriptToShots(
+    scriptText: string,
+    lockCard: AssetLockCard
+  ): Promise<ParsedShotDraft[]> {
+    if (!scriptText.trim()) {
+      throw new PipelinePermanentError('剧本文本不能为空', 400);
+    }
+    if (
+      !this.transportOverride &&
+      (process.env.NEBIUS_API_KEY ||
+        process.env.AIAND_API_KEY ||
+        process.env.MINIMAX_VIDEO_API_KEY)
+    ) {
+      return parseScriptWithNebiusGlm(scriptText, lockCard);
+    }
+    if (!this.transportOverride && process.env.GEMINI_API_KEY) {
+      return this.geminiHelper.parseScriptToShots(scriptText, lockCard);
+    }
+    const apiKey = this.getApiKey();
+    const baseUrl = resolveSafeAiandBaseUrl(this.transportOverride?.baseUrl);
+    const fetchImpl = this.getFetch();
+
+    const charCatalog = lockCard.characters
+      .map((c) => `${c.id}:${c.tag}(别名:${c.aliases.join('/')})`)
+      .join('; ');
+    const sceneCatalog = lockCard.scenes
+      .map((s) => `${s.id}:${s.name}`)
+      .join('; ');
+
+    const res = await fetchImpl(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'deepseek-ai/deepseek-v4.1-flash-1214',
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是专业 AI 短剧分镜导演。将输入剧本拆解为 4 到 6 个分镜的 JSON 数组。每项包含：sceneId、characterIds、speakerCharacterId、shotSize (全景/中景/近景/面部特写)、cameraAngle、cameraMovement (有台词必须填"固定镜头")、focalLength (24mm/35mm/50mm/85mm)、durationSec (整数 4-8)、blocking、actionDescription、dialogue。只输出合法 JSON 数组，不要包含 Markdown 代码块。',
+          },
+          {
+            role: 'user',
+            content: `可用角色：[${charCatalog}]\n可用场景：[${sceneCatalog}]\n剧本内容：\n${scriptText}`,
+          },
+        ],
+      }),
+      redirect: 'error',
+    });
+
+    if (!res.ok) {
+      if (res.status === 429 || res.status >= 500) {
+        const detail = await parseUpstreamErrorDetail(res);
+        throw new PipelineTransientError(
+          `ai& 分镜拆解节点繁忙 (${res.status}): ${detail.message}`,
+          res.status
+        );
+      }
+      const detail = await parseUpstreamErrorDetail(res);
+      throw new PipelinePermanentError(
+        `ai& 分镜拆解请求失败 (${res.status}): ${detail.message}`,
+        res.status
+      );
+    }
+
+    const json = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawText = (json.choices?.[0]?.message?.content ?? '')
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    let parsedRaw: unknown = [];
+    try {
+      parsedRaw = JSON.parse(rawText || '[]');
+    } catch {
+      parsedRaw = [];
+    }
+    const parsed: ParsedShotDraft[] = Array.isArray(parsedRaw)
+      ? (parsedRaw as ParsedShotDraft[])
+      : parsedRaw &&
+          typeof parsedRaw === 'object' &&
+          Array.isArray((parsedRaw as { shots?: unknown }).shots)
+        ? (parsedRaw as { shots: ParsedShotDraft[] }).shots
+        : [];
+    if (parsed.length === 0) {
+      return deterministicParseScript(scriptText, lockCard);
+    }
+
+    const resolveCharId = (raw?: string | null): string | null => {
+      if (!raw) return null;
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const found = lockCard.characters.find(
+        (c) =>
+          c.id === trimmed ||
+          c.tag === trimmed ||
+          trimmed.includes(c.id) ||
+          trimmed.includes(c.tag) ||
+          c.aliases.some((al) => Boolean(al) && trimmed.includes(al))
+      );
+      return found?.id ?? null;
+    };
+
+    const resolveSceneId = (raw?: string | null): string => {
+      const fallback = lockCard.scenes[0]?.id ?? 'SC-001';
+      if (!raw) return fallback;
+      const trimmed = raw.trim();
+      const found = lockCard.scenes.find(
+        (s) =>
+          s.id === trimmed ||
+          trimmed.includes(s.id) ||
+          s.name.includes(trimmed) ||
+          trimmed.includes(s.name.split('·')[0].trim())
+      );
+      return found?.id ?? fallback;
+    };
+
+    const mapped = parsed.map((d) => {
+      const normalizedChars = Array.from(
+        new Set(
+          (Array.isArray(d.characterIds) ? d.characterIds : [])
+            .map((cid) => resolveCharId(cid))
+            .filter((cid): cid is string => Boolean(cid))
+        )
+      );
+      const finalCharIds =
+        normalizedChars.length > 0
+          ? normalizedChars
+          : lockCard.characters[0]
+            ? [lockCard.characters[0].id]
+            : [];
+      const cleanDialogue = (d.dialogue ?? '').trim();
+      const resolvedSpeaker = cleanDialogue
+        ? resolveCharId(d.speakerCharacterId) ?? finalCharIds[0] ?? null
+        : null;
+      const minSpeechSec = cleanDialogue
+        ? Math.max(4, Math.ceil(cleanDialogue.length / 3.4) + 1)
+        : 4;
+
+      const normalizedProps = Array.isArray(d.propIds)
+        ? Array.from(
+            new Set(
+              d.propIds
+                .map((pid) => {
+                  const trimmed = String(pid ?? '').trim();
+                  if (!trimmed) return null;
+                  const found = lockCard.props.find(
+                    (p) =>
+                      p.id === trimmed ||
+                      trimmed.includes(p.id) ||
+                      p.name.includes(trimmed) ||
+                      trimmed.includes(p.name)
+                  );
+                  return found?.id ?? null;
+                })
+                .filter((pid): pid is string => Boolean(pid))
+            )
+          )
+        : undefined;
+
+      return {
+        sceneId: resolveSceneId(d.sceneId),
+        characterIds: finalCharIds,
+        ...(normalizedProps !== undefined ? { propIds: normalizedProps } : {}),
+        speakerCharacterId: resolvedSpeaker,
+        ...(d.deliveryMode ? { deliveryMode: d.deliveryMode } : {}),
+        shotSize: (d.shotSize || '中景').trim(),
+        cameraAngle: (d.cameraAngle || '平视机位').trim(),
+        cameraMovement: cleanDialogue
+          ? '固定镜头'
+          : (d.cameraMovement || '缓慢推镜头').trim(),
+        focalLength: (d.focalLength || '50mm').trim(),
+        blocking: (d.blocking || '主体位于画面视觉中心').trim(),
+        actionDescription: (d.actionDescription || '神态自然克制').trim(),
+        dialogue: cleanDialogue,
+        durationSec: Math.max(
+          minSpeechSec,
+          Math.min(16, Number(d.durationSec) || 5)
+        ),
+      };
+    });
+    return enforceShortDramaShotGuardrails(mapped, lockCard).shots;
+  }
+
+  public async generateKeyframeImage(
+    ctx: MediaGenerationContext
+  ): Promise<GeneratedMediaResult> {
+    if (
+      ctx.visualQualityTier === 'multimodal-pro' &&
+      Boolean(process.env.GEMINI_API_KEY)
+    ) {
+      return this.geminiHelper.generateKeyframeImage(ctx);
+    }
+    const localFrame = await this.offlineFallback.generateKeyframeImage(ctx);
+    return {
+      ...localFrame,
+      estimatedCostUsd: 0,
+      summary: '本地分镜构图预演（$0 · 视频阶段直连 MiniMax H3 云端渲染）',
+    };
+  }
+
+  private async uploadVisionReferenceIfNeeded(
+    buffer: Buffer,
+    mimeType: 'image/png' | 'image/jpeg' | 'image/webp',
+    label: string,
+    baseUrl: string,
+    apiKey: string
+  ): Promise<string> {
+    const keyFingerprint = crypto
+      .createHash('sha256')
+      .update(`${baseUrl}:${apiKey}`)
+      .digest('hex')
+      .slice(0, 12);
+    const contentHash = crypto
+      .createHash('sha256')
+      .update(buffer)
+      .digest('hex');
+    const cacheKey = `${keyFingerprint}:${contentHash}`;
+    const cachedId = uploadedAiandVisionFileCache.get(cacheKey);
+    if (cachedId) {
+      return cachedId;
+    }
+
+    const ext =
+      mimeType === 'image/jpeg'
+        ? 'jpg'
+        : mimeType === 'image/webp'
+          ? 'webp'
+          : 'png';
+    const form = new FormData();
+    form.append('purpose', 'vision');
+    form.append(
+      'file',
+      new Blob([new Uint8Array(buffer)], { type: mimeType }),
+      `${label}.${ext}`
+    );
+
+    const res = await this.getFetch()(`${baseUrl}/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: form,
+      redirect: 'error',
+    });
+
+    if (!res.ok) {
+      const detail = await parseUpstreamErrorDetail(res);
+      if (res.status === 429 || res.status >= 500) {
+        throw new PipelineTransientError(
+          `MiniMax H3 参考图上传临时失败 (${res.status}): ${detail.message}`,
+          res.status
+        );
+      }
+      throw new PipelinePermanentError(
+        `MiniMax H3 参考图上传被拒绝 (${res.status}): ${detail.message}`,
+        res.status
+      );
+    }
+
+    const uploaded = (await res.json()) as { id?: string };
+    const fileId = (uploaded.id ?? '').trim();
+    if (!SAFE_REMOTE_ID_RE.test(fileId)) {
+      throw new PipelineTransientError(
+        'MiniMax H3 文件服务返回了无效的 file_id',
+        502
+      );
+    }
+    uploadedAiandVisionFileCache.set(cacheKey, fileId);
+    return fileId;
+  }
+
+  public async generateShotVideo(
+    ctx: MediaGenerationContext,
+    keyframeBuffer: Buffer
+  ): Promise<GeneratedMediaResult> {
+    if (
+      ctx.shot.simulateTransientFailures &&
+      ctx.shot.simulateTransientFailures > 0
+    ) {
+      ctx.shot.simulateTransientFailures -= 1;
+      throw new PipelineTransientError(
+        '模拟上游 MiniMax H3 视频节点 429 临时限流（自动触发指数退避重试）',
+        429
+      );
+    }
+
+    const apiKey = this.getApiKey();
+    const baseUrl = resolveSafeAiandBaseUrl(this.transportOverride?.baseUrl);
+    const modelId = resolveMiniMaxH3ModelId(this.transportOverride?.modelId);
+    // Hard short-drama anti-freeze ceiling: cap single H3 take to <=12s so characters never stall in wax-statue freezes
+    const maxSeconds = 12;
+    const requestedSeconds = Math.max(
+      4,
+      Math.min(maxSeconds, Math.round(ctx.shot.durationSec))
+    );
+    const fetchImpl = this.getFetch();
+
+    const MAX_VISION_BYTES = 30 * 1024 * 1024;
+    const keyframeMime = detectRasterMimeTypeFromBuffer(keyframeBuffer);
+
+    let conditioningMode: 'first_frame' | 'references' | 'text' = 'text';
+    const requestPayload: Record<string, unknown> = {
+      model: modelId,
+      seconds: requestedSeconds,
+      aspect_ratio: ctx.lockCard.aspectRatio,
+    };
+
+    if (
+      keyframeMime &&
+      keyframeBuffer.length > 0 &&
+      keyframeBuffer.length <= MAX_VISION_BYTES
+    ) {
+      const firstFrameFileId = await this.uploadVisionReferenceIfNeeded(
+        keyframeBuffer,
+        keyframeMime,
+        `shot_${ctx.shot.shotNumber}_first_frame`,
+        baseUrl,
+        apiKey
+      );
+      requestPayload.image_reference = [
+        {
+          file_id: firstFrameFileId,
+          role: 'first_frame',
+        },
+      ];
+      conditioningMode = 'first_frame';
+    } else {
+      const rasterRefs = extractRasterReferenceBlocks(
+        ctx.compiled.referenceSlots
+      ).slice(0, 9);
+      const refFileIds: string[] = [];
+      for (const ref of rasterRefs) {
+        const refBuf = Buffer.from(ref.data, 'base64');
+        const verifiedMime = detectRasterMimeTypeFromBuffer(refBuf);
+        if (
+          verifiedMime &&
+          refBuf.length > 0 &&
+          refBuf.length <= MAX_VISION_BYTES
+        ) {
+          const fid = await this.uploadVisionReferenceIfNeeded(
+            refBuf,
+            verifiedMime,
+            `ref_${ref.assetId}`,
+            baseUrl,
+            apiKey
+          );
+          refFileIds.push(fid);
+        }
+      }
+      if (refFileIds.length > 0) {
+        requestPayload.references = {
+          images: refFileIds.map((file_id) => ({ file_id })),
+        };
+        conditioningMode = 'references';
+      }
+    }
+
+    requestPayload.prompt = buildMiniMaxH3VideoPrompt(ctx, conditioningMode);
+
+    const createRes = await fetchImpl(`${baseUrl}/videos`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(requestPayload),
+      redirect: 'error',
+    });
+
+    if (!createRes.ok) {
+      const detail = await parseUpstreamErrorDetail(createRes);
+      if (createRes.status === 429 || createRes.status >= 500) {
+        const headerRetrySec = Number(createRes.headers.get('retry-after') ?? '');
+        const msgRetryMatch = /try again in\s+(\d+(?:\.\d+)?)\s*s/i.exec(
+          detail.message
+        );
+        const parsedSec =
+          Number.isFinite(headerRetrySec) && headerRetrySec > 0
+            ? headerRetrySec
+            : msgRetryMatch
+              ? Number(msgRetryMatch[1])
+              : 0;
+        const isConcurrentSlotLimit =
+          /(in progress|maximum for your plan)/i.test(detail.message);
+        const retryAfterMs =
+          parsedSec > 0
+            ? Math.min(120_000, Math.ceil(parsedSec * 1000) + 1500)
+            : isConcurrentSlotLimit
+              ? 15_000
+              : createRes.status === 429
+                ? 4_000
+                : undefined;
+        throw new PipelineTransientError(
+          `MiniMax H3 视频任务提交繁忙 (${createRes.status}): ${detail.message}`,
+          createRes.status,
+          retryAfterMs
+        );
+      }
+      const agreementHint =
+        detail.code === 'agreement_required'
+          ? '（请先使用对应账号登录 aiand.com 控制台同意 Video Service Terms）'
+          : '';
+      throw new PipelinePermanentError(
+        `MiniMax H3 视频任务被拒绝 (${createRes.status}): ${detail.message}${agreementHint}`,
+        createRes.status
+      );
+    }
+
+    let job = (await createRes.json()) as AiandVideoJobResponse;
+    const jobId = (job.id ?? '').trim();
+    if (!SAFE_REMOTE_ID_RE.test(jobId)) {
+      throw new PipelineTransientError(
+        'MiniMax H3 返回了无效的视频任务 ID',
+        502
+      );
+    }
+
+    const pollIntervalMs = Math.max(
+      5,
+      this.transportOverride?.pollIntervalMs ?? 3000
+    );
+    const maxPollDurationMs = Math.max(
+      50,
+      this.transportOverride?.maxPollDurationMs ?? 480_000
+    );
+    const deadline = Date.now() + maxPollDurationMs;
+
+    while (job.status !== 'completed') {
+      if (job.status === 'failed') {
+        const errCode = job.error?.code ?? 'failed';
+        const errMsg = job.error?.message ?? '上游渲染失败';
+        if (errCode.includes('unavailable')) {
+          throw new PipelineTransientError(
+            `MiniMax H3 服务暂时不可用 (${errCode}): ${errMsg}`,
+            503
+          );
+        }
+        throw new PipelinePermanentError(
+          `MiniMax H3 视频渲染失败 (${errCode}): ${errMsg}`,
+          400
+        );
+      }
+      if (job.status === 'canceled') {
+        throw new PipelinePermanentError(
+          `MiniMax H3 视频任务已取消 (${jobId})`,
+          400
+        );
+      }
+      if (Date.now() >= deadline) {
+        throw new PipelineTransientError(
+          `MiniMax H3 视频渲染等待超时 (${jobId}, 当前状态: ${job.status})`,
+          504
+        );
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      const pollRes = await fetchImpl(
+        `${baseUrl}/videos/${encodeURIComponent(jobId)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+          },
+          redirect: 'error',
+        }
+      );
+      if (!pollRes.ok) {
+        const detail = await parseUpstreamErrorDetail(pollRes);
+        if (pollRes.status === 429 || pollRes.status >= 500) {
+          throw new PipelineTransientError(
+            `MiniMax H3 状态轮询临时异常 (${pollRes.status}): ${detail.message}`,
+            pollRes.status
+          );
+        }
+        throw new PipelinePermanentError(
+          `MiniMax H3 状态查询失败 (${pollRes.status}): ${detail.message}`,
+          pollRes.status
+        );
+      }
+      job = (await pollRes.json()) as AiandVideoJobResponse;
+    }
+
+    const contentUrl = `${baseUrl}/videos/${encodeURIComponent(jobId)}/content`;
+    let downloadRes = await fetchImpl(contentUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      redirect: 'manual',
+    });
+
+    if ([301, 302, 303, 307, 308].includes(downloadRes.status)) {
+      const location = downloadRes.headers.get('location');
+      if (!location) {
+        throw new PipelineTransientError(
+          'MiniMax H3 视频下载重定向缺少 Location 头',
+          502
+        );
+      }
+      const redirectUrl = new URL(location, contentUrl);
+      if (
+        redirectUrl.protocol !== 'https:' ||
+        isPrivateOrLocalHostname(redirectUrl.hostname)
+      ) {
+        throw new PipelinePermanentError(
+          `拒绝不安全的视频下载重定向目标: ${redirectUrl.origin}`,
+          400
+        );
+      }
+      const sameOrigin = redirectUrl.origin === new URL(baseUrl).origin;
+      downloadRes = await fetchImpl(redirectUrl.toString(), {
+        method: 'GET',
+        headers: sameOrigin ? { Authorization: `Bearer ${apiKey}` } : {},
+        redirect: 'error',
+      });
+    }
+
+    if (!downloadRes.ok) {
+      throw new PipelineTransientError(
+        `下载 MiniMax H3 成片失败 (HTTP ${downloadRes.status})`,
+        downloadRes.status
+      );
+    }
+
+    const videoBuffer = Buffer.from(await downloadRes.arrayBuffer());
+    if (videoBuffer.length === 0) {
+      throw new PipelineTransientError('MiniMax H3 下载的视频字节流为空', 502);
+    }
+
+    const fallbackPerSec = modelId.endsWith('-fast') ? 0.0125 : 0.055;
+    const parsedJobCost =
+      job.currency === 'usd' &&
+      job.cost !== null &&
+      job.cost !== undefined &&
+      Number.isFinite(Number(job.cost))
+        ? Number(job.cost)
+        : Number((requestedSeconds * fallbackPerSec).toFixed(4));
+
+    const modeLabel =
+      conditioningMode === 'first_frame'
+        ? '首帧锁脸图生视频'
+        : conditioningMode === 'references'
+          ? '参考图锁脸生视频'
+          : 'H3 文本直出生视频';
+
+    return {
+      buffer: videoBuffer,
+      mimeType: 'video/mp4',
+      extension: 'mp4',
+      estimatedCostUsd: parsedJobCost,
+      summary: `MiniMax H3 (${modelId} · ${requestedSeconds}s · ${modeLabel}) 云端生成完成`,
+    };
+  }
+
+  public async generateDialogueAudio(
+    ctx: MediaGenerationContext
+  ): Promise<GeneratedMediaResult> {
+    const delivery = ctx.shot.deliveryMode ?? 'spoken';
+    // MiniMax H3 natively synthesizes lip-synced spoken dialogue (<d>[Chinese] ...</d>) + ambient rain/foley.
+    // Only synthesize an external TTS voiceover track for inner_monologue / offscreen VO shots where mouths stay closed.
+    if (
+      (delivery === 'inner_monologue' || delivery === 'offscreen') &&
+      process.env.GEMINI_API_KEY
+    ) {
+      return this.geminiHelper.generateDialogueAudio(ctx);
+    }
+    const localWav = await this.offlineFallback.generateDialogueAudio(ctx);
+    return {
+      ...localWav,
+      estimatedCostUsd: 0,
+      summary: 'MiniMax H3 原生唇形同步人声与环境音轨（母带直通保留原声）',
+    };
+  }
+}
+
 export function resolvePipelineProvider(
   providerId: AdapterProviderId
 ): MediaPipelineProvider {
   if (providerId === 'gemini-hybrid') return new GeminiHybridProvider();
+  if (providerId === 'minimax-h3') return new MiniMaxH3Provider();
   if (providerId === 'custom-http') return new CustomHttpWorkflowProvider();
   return new OfflineSimulatorProvider();
 }

@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Camera,
   Check,
   Copy,
   Dices,
   Play,
   RotateCcw,
   Save,
+  Scissors,
   Sparkles,
   Volume2,
   Wrench,
@@ -14,6 +16,7 @@ import {
 import { compileShotConsistencyPayload } from '../pipeline/consistencyEngine';
 import type { ShotRerunMode } from '../pipeline/orchestrator';
 import { PROMPT_DIALECT_LABELS } from '../pipeline/promptDialects';
+import { computeEffectiveShotTrimWindow } from '../pipeline/shotGuardrails';
 import type {
   AdapterProviderId,
   AssetLockCard,
@@ -31,6 +34,7 @@ import {
 
 interface PipelineShotDrawerProps {
   shot: PipelineShot | null;
+  episodeShots?: PipelineShot[];
   lockCard: AssetLockCard;
   providerId: AdapterProviderId;
   promptDialect?: PromptDialectId;
@@ -39,7 +43,10 @@ interface PipelineShotDrawerProps {
   onClose: () => void;
   onSubmitShotUpdate: (
     shotId: string,
-    patch: Partial<PipelineShot>,
+    patch: Omit<Partial<PipelineShot>, 'trimStartSec' | 'trimEndSec'> & {
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
+    },
     rerunMode: ShotRerunMode
   ) => Promise<void>;
   onSelectVersion: (
@@ -48,6 +55,12 @@ interface PipelineShotDrawerProps {
     versionId: string
   ) => Promise<void>;
   onSaveLockCard?: (nextCard: AssetLockCard) => Promise<void>;
+  onAutoTrimShot?: (shotId: string) => Promise<string | void>;
+  onPromoteFrameToAnchor?: (params: {
+    shotId: string;
+    targetType: 'character' | 'scene' | 'prop';
+    targetId: string;
+  }) => Promise<void>;
 }
 
 const SHOT_SIZES = ['大远景', '全景', '中景', '近景', '面部特写', '局部特写'];
@@ -69,6 +82,7 @@ const FOCAL_LENGTHS = ['24mm', '35mm', '50mm', '85mm', '105mm'];
 
 export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
   shot,
+  episodeShots,
   lockCard,
   providerId,
   promptDialect = 'universal-7layer',
@@ -78,6 +92,8 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
   onSubmitShotUpdate,
   onSelectVersion,
   onSaveLockCard,
+  onAutoTrimShot,
+  onPromoteFrameToAnchor,
 }) => {
   const [sceneId, setSceneId] = useState('');
   const [characterIds, setCharacterIds] = useState<string[]>([]);
@@ -114,6 +130,16 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
     null
   );
   const [writingLockCard, setWritingLockCard] = useState(false);
+  const [polishingWithGlm, setPolishingWithGlm] = useState(false);
+  const [glmPolishNote, setGlmPolishNote] = useState<string | null>(null);
+
+  // $0 Non-Destructive In/Out Clip Trimming & Visual Anchor Promotion State
+  const [trimInSec, setTrimInSec] = useState<number>(0);
+  const [trimOutSec, setTrimOutSec] = useState<number>(3);
+  const [autoTrimming, setAutoTrimming] = useState(false);
+  const [promotingAnchor, setPromotingAnchor] = useState(false);
+  const [anchorTargetKey, setAnchorTargetKey] = useState<string>('');
+  const [postTrimFeedback, setPostTrimFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     setPreviewDialect(promptDialect);
@@ -123,6 +149,7 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
     if (!shot) return;
     setSceneId(shot.sceneId);
     setCharacterIds(shot.characterIds);
+    setGlmPolishNote(null);
     setSpeakerCharacterId(shot.speakerCharacterId ?? '');
     setPropIds(shot.propIds);
     setDeliveryMode(shot.deliveryMode ?? 'spoken');
@@ -131,6 +158,11 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
     setCameraMovement(shot.cameraMovement);
     setFocalLength(shot.focalLength);
     setDurationSec(shot.durationSec);
+    const effTrim = computeEffectiveShotTrimWindow(shot);
+    setTrimInSec(effTrim.trimStartSec);
+    setTrimOutSec(effTrim.trimEndSec);
+    setAnchorTargetKey(`scene:${shot.sceneId}`);
+    setPostTrimFeedback(null);
     setSeed(shot.seed);
     setBlocking(shot.blocking);
     setActionDescription(shot.actionDescription);
@@ -182,11 +214,23 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
 
   const liveCompiled = useMemo(() => {
     if (!liveDraftShot) return null;
+    const draftEpisodeShots =
+      episodeShots && episodeShots.length > 0
+        ? episodeShots.map((s) => (s.id === liveDraftShot.id ? liveDraftShot : s))
+        : undefined;
     return compileShotConsistencyPayload(liveDraftShot, lockCard, providerId, {
       promptDialect,
       visualQualityTier,
+      episodeShots: draftEpisodeShots,
     });
-  }, [liveDraftShot, lockCard, providerId, promptDialect, visualQualityTier]);
+  }, [
+    liveDraftShot,
+    episodeShots,
+    lockCard,
+    providerId,
+    promptDialect,
+    visualQualityTier,
+  ]);
 
   if (!shot || !liveDraftShot || !liveCompiled) return null;
 
@@ -283,7 +327,173 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
     }
   };
 
-  const busy = isPipelineRunning || submittingMode !== null || writingLockCard;
+  const busy =
+    isPipelineRunning ||
+    submittingMode !== null ||
+    writingLockCard ||
+    polishingWithGlm ||
+    autoTrimming ||
+    promotingAnchor;
+
+  const activeVidVer = shot.stages.video.versions.find(
+    (v) => v.versionId === shot.stages.video.activeVersionId
+  );
+  const activeImgVer = shot.stages.image.versions.find(
+    (v) => v.versionId === shot.stages.image.activeVersionId
+  );
+  const hasMp4Video = Boolean(
+    activeVidVer?.mediaUrl && activeVidVer.mimeType === 'video/mp4'
+  );
+  const hasExtractableRaster =
+    hasMp4Video ||
+    Boolean(
+      activeImgVer?.mediaUrl &&
+        activeImgVer.mimeType !== 'image/svg+xml'
+    );
+
+  const liveTrimPreview = computeEffectiveShotTrimWindow({
+    durationSec,
+    trimStartSec: trimInSec,
+    trimEndSec: trimOutSec,
+  });
+
+  const handleApplyTrimRemaster = async (resetFull = false) => {
+    setSubmittingMode('remaster-trim-only');
+    setErrorMsg(null);
+    setPostTrimFeedback(null);
+    try {
+      const nextIn = resetFull ? null : liveTrimPreview.trimStartSec;
+      const nextOut = resetFull ? null : liveTrimPreview.trimEndSec;
+      await onSubmitShotUpdate(
+        shot.id,
+        {
+          trimStartSec: nextIn,
+          trimEndSec: nextOut,
+        },
+        'remaster-trim-only'
+      );
+      if (resetFull) {
+        setTrimInSec(0);
+        setTrimOutSec(durationSec);
+        setPostTrimFeedback('已恢复本镜完整原片时长，并完成全集母带与字幕 $0 同步重混。');
+      } else {
+        setPostTrimFeedback(
+          `已应用无损精剪（保留 ${liveTrimPreview.trimStartSec}s – ${liveTrimPreview.trimEndSec}s，净长 ${liveTrimPreview.trimmedDurationSec}s），母带与字幕已 $0 同步更新。`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '应用出入点精剪失败');
+    } finally {
+      setSubmittingMode(null);
+    }
+  };
+
+  const handleSmartAutoTrim = async () => {
+    if (!onAutoTrimShot) return;
+    setAutoTrimming(true);
+    setErrorMsg(null);
+    setPostTrimFeedback(null);
+    try {
+      const reason = await onAutoTrimShot(shot.id);
+      setPostTrimFeedback(
+        reason
+          ? `FFmpeg 静帧/静音扫描完成（$0）：${reason}`
+          : 'FFmpeg 静帧/静音扫描与母带重混已完成（$0）。'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '智能静帧/静音检测失败');
+    } finally {
+      setAutoTrimming(false);
+    }
+  };
+
+  const handlePromoteAnchor = async () => {
+    if (!onPromoteFrameToAnchor || !anchorTargetKey) return;
+    const [rawType, rawId] = anchorTargetKey.split(':');
+    const targetType: 'character' | 'scene' | 'prop' =
+      rawType === 'character'
+        ? 'character'
+        : rawType === 'prop'
+          ? 'prop'
+          : 'scene';
+    if (!rawId) return;
+    setPromotingAnchor(true);
+    setErrorMsg(null);
+    setPostTrimFeedback(null);
+    try {
+      await onPromoteFrameToAnchor({
+        shotId: shot.id,
+        targetType,
+        targetId: rawId,
+      });
+      const label =
+        targetType === 'scene'
+          ? lockCard.scenes.find((s) => s.id === rawId)?.name ?? rawId
+          : targetType === 'prop'
+            ? (lockCard.props ?? []).find((p) => p.id === rawId)?.name ?? rawId
+            : lockCard.characters.find((c) => c.id === rawId)?.tag ?? rawId;
+      const typeName =
+        targetType === 'scene'
+          ? '场景'
+          : targetType === 'prop'
+            ? '关键道具'
+            : '角色';
+      setPostTrimFeedback(
+        `已提取本镜实拍高清帧并锁入${typeName}「${label}」，后续同场/同角色/同道具镜头将自动使用该实拍参考图！`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '提取实拍帧锁入资产卡失败');
+    } finally {
+      setPromotingAnchor(false);
+    }
+  };
+
+  const handlePolishWithGlm = async () => {
+    if (!shot) return;
+    setErrorMsg(null);
+    setGlmPolishNote(null);
+    setPolishingWithGlm(true);
+    try {
+      const res = await fetch('/api/pipeline/llm/polish-shot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shotId: shot.id,
+          draft: {
+            shotSize,
+            cameraAngle,
+            cameraMovement,
+            blocking,
+            actionDescription,
+            dialogue,
+          },
+        }),
+      });
+      const json = (await res.json()) as {
+        blocking?: string;
+        actionDescription?: string;
+        directorNote?: string;
+        modelId?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || `GLM-5.4 精修失败 (${res.status})`);
+      }
+      if (json.blocking) setBlocking(json.blocking);
+      if (json.actionDescription) setActionDescription(json.actionDescription);
+      setGlmPolishNote(
+        `GLM-5.4（${json.modelId ?? 'zai-org/GLM-5.4'}）已精修：${
+          json.directorNote ?? '已强化轴线走位与克制微表情细节'
+        }`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : '调用 GLM-5.4 精修单镜失败'
+      );
+    } finally {
+      setPolishingWithGlm(false);
+    }
+  };
 
   const filteredWasteRules =
     wasteLayerFilter === 'all'
@@ -466,20 +676,38 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
 
             {(lockCard.props ?? []).length > 0 && (
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                   <span className="text-xs font-medium text-slate-700">
-                    本镜入镜关键道具（{propIds === undefined ? '当前按动作/台词自动识别' : '已手动指定'}）
+                    本镜台面/手持关键道具（
+                    {propIds === undefined
+                      ? '跨镜台面驻留自动继承'
+                      : propIds.length === 0
+                        ? '已设为无道具净空区'
+                        : '已手动锁定在场道具'}
+                    ）
                   </span>
-                  {propIds !== undefined && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setPropIds(undefined)}
-                      className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline whitespace-nowrap"
-                    >
-                      恢复自动识别
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {!(Array.isArray(propIds) && propIds.length === 0) && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setPropIds([])}
+                        className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline whitespace-nowrap"
+                      >
+                        设为无道具净空区
+                      </button>
+                    )}
+                    {propIds !== undefined && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setPropIds(undefined)}
+                        className="text-[11px] font-medium text-slate-600 hover:text-slate-900 underline whitespace-nowrap"
+                      >
+                        恢复跨镜自动继承
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {(lockCard.props ?? []).map((pr) => {
@@ -639,12 +867,27 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
             </div>
 
             <div>
-              <label
-                htmlFor="drawer-blocking"
-                className="block text-xs font-medium text-slate-700 mb-1"
-              >
-                人物站位与画面构图
-              </label>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="drawer-blocking"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  人物站位与画面构图
+                </label>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handlePolishWithGlm()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    {polishingWithGlm
+                      ? 'GLM-5.4 正在精修调度...'
+                      : 'GLM-5.4 精修本镜走位与微表情'}
+                  </span>
+                </button>
+              </div>
               <input
                 id="drawer-blocking"
                 type="text"
@@ -653,6 +896,11 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
                 onChange={(e) => setBlocking(e.target.value)}
                 className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
               />
+              {glmPolishNote && (
+                <div className="text-xs text-emerald-800 mt-1.5">
+                  {glmPolishNote}
+                </div>
+              )}
             </div>
 
             <div>
@@ -729,6 +977,182 @@ export const PipelineShotDrawer: React.FC<PipelineShotDrawerProps> = ({
                 稳定性演练：在下次生图时注入 1 次模拟 HTTP 429 临时限流故障，验证指数退避自动重试
               </label>
             </div>
+          </div>
+
+          {/* Section 2B: $0 Non-Destructive In/Out Clip Trim, Freeze Detection & Visual Anchor Promotion */}
+          <div className="p-6 space-y-3.5 bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-900">
+                02B. 无损掐头去尾精剪与实拍视觉锚点提取（$0 本地精修）
+              </span>
+              <span className="text-xs font-mono tabular-nums text-slate-600">
+                净保留 {liveTrimPreview.trimmedDurationSec}s / 原片 {durationSec}s
+              </span>
+            </div>
+
+            <p className="text-xs text-slate-500 leading-relaxed">
+              无需花钱重抽视频：可一键用 FFmpeg 扫描并裁掉尾帧僵立蜡像感或开头迟疑静音，也可以将本镜满意的实拍画面一键锁入场景/角色卡供全集复用。
+            </p>
+
+            {hasMp4Video && activeVidVer && (
+              <div className="bg-slate-950 rounded-md overflow-hidden max-h-56 flex items-center justify-center">
+                <video
+                  key={activeVidVer.mediaUrl}
+                  src={activeVidVer.mediaUrl}
+                  poster={
+                    activeImgVer?.mediaUrl &&
+                    activeImgVer.mimeType !== 'image/svg+xml'
+                      ? activeImgVer.mediaUrl
+                      : undefined
+                  }
+                  controls
+                  playsInline
+                  preload="metadata"
+                  aria-label={`第 ${shot.shotNumber} 镜精剪预览播放器`}
+                  className="max-h-56 w-auto object-contain"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
+              <div>
+                <label
+                  htmlFor="drawer-trim-in"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  入点 In（秒）
+                </label>
+                <input
+                  id="drawer-trim-in"
+                  type="number"
+                  step="0.1"
+                  min={0}
+                  max={Math.max(0, durationSec - 1)}
+                  disabled={busy}
+                  value={trimInSec}
+                  onChange={(e) => setTrimInSec(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="drawer-trim-out"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  出点 Out（秒）
+                </label>
+                <input
+                  id="drawer-trim-out"
+                  type="number"
+                  step="0.1"
+                  min={0.5}
+                  max={durationSec}
+                  disabled={busy}
+                  value={trimOutSec}
+                  onChange={(e) =>
+                    setTrimOutSec(
+                      Math.max(0.5, Math.min(durationSec, Number(e.target.value) || durationSec))
+                    )
+                  }
+                  className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md"
+                />
+              </div>
+
+              <div className="col-span-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy || !hasMp4Video}
+                  onClick={() => void handleApplyTrimRemaster(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  <span>
+                    {submittingMode === 'remaster-trim-only'
+                      ? '正在重混母带...'
+                      : '应用精剪并重混母带 ($0)'}
+                  </span>
+                </button>
+
+                {liveTrimPreview.isTrimmed && (
+                  <button
+                    type="button"
+                    disabled={busy || !hasMp4Video}
+                    onClick={() => void handleApplyTrimRemaster(true)}
+                    className="px-2.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    恢复原长
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
+              {onAutoTrimShot && (
+                <button
+                  type="button"
+                  disabled={busy || !hasMp4Video}
+                  onClick={() => void handleSmartAutoTrim()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  <span>
+                    {autoTrimming
+                      ? '正在扫描静帧与尾段静音...'
+                      : '智能检测并裁除僵立/静音废帧 ($0)'}
+                  </span>
+                </button>
+              )}
+
+              {onPromoteFrameToAnchor && (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <label htmlFor="drawer-promote-target" className="sr-only">
+                    选择要锁入实拍帧的目标资产
+                  </label>
+                  <select
+                    id="drawer-promote-target"
+                    disabled={busy || !hasExtractableRaster}
+                    value={anchorTargetKey}
+                    onChange={(e) => setAnchorTargetKey(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md truncate max-w-44"
+                  >
+                    {lockCard.scenes.map((sc) => (
+                      <option key={`scene:${sc.id}`} value={`scene:${sc.id}`}>
+                        场景：{sc.name}
+                      </option>
+                    ))}
+                    {lockCard.characters.map((ch) => (
+                      <option key={`character:${ch.id}`} value={`character:${ch.id}`}>
+                        角色：{ch.tag}
+                      </option>
+                    ))}
+                    {(lockCard.props ?? []).map((pr) => (
+                      <option key={`prop:${pr.id}`} value={`prop:${pr.id}`}>
+                        道具：{pr.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy || !hasExtractableRaster}
+                    onClick={() => void handlePromoteAnchor()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    <span>{promotingAnchor ? '提取中...' : '取实拍帧锁入资产卡'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {postTrimFeedback && (
+              <div
+                role="status"
+                className="p-2.5 bg-emerald-50/80 border border-emerald-200 rounded-md text-xs text-emerald-900 leading-relaxed"
+              >
+                {postTrimFeedback}
+              </div>
+            )}
           </div>
 
           {/* Section 3: Live DAG Dirty Stage Preview & Compiled Reference Division */}

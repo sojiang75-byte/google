@@ -247,10 +247,10 @@ export function buildTitleCardSvg(
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
     `  <rect width="${width}" height="${height}" fill="#000000"/>`,
-    `  <text x="${cx}" y="${seriesY}" text-anchor="middle" fill="#EEE5D6" fill-opacity="0.66" font-family="Unifont, Noto Serif CJK SC, serif" font-size="${seriesFontSize}" letter-spacing="6">${safeSeries}</text>`,
-    `  <text x="${cx}" y="${mainY}" text-anchor="middle" fill="#F3ECE1" font-family="Unifont, Noto Serif CJK SC, serif" font-size="${mainFontSize}" font-weight="600" letter-spacing="4">${safeEpisodeName}</text>`,
+    `  <text x="${cx}" y="${seriesY}" text-anchor="middle" fill="#EEE5D6" fill-opacity="0.72" font-family="Noto Serif SC, Noto Serif CJK SC, Unifont, serif" font-size="${seriesFontSize}" letter-spacing="6">${safeSeries}</text>`,
+    `  <text x="${cx}" y="${mainY}" text-anchor="middle" fill="#F5EFE6" font-family="Noto Serif SC, Noto Serif CJK SC, Unifont, serif" font-size="${mainFontSize}" font-weight="600" letter-spacing="4">${safeEpisodeName}</text>`,
     `  <line x1="${cx - ruleHalfGap - ruleLen}" y1="${ruleY}" x2="${cx - ruleHalfGap}" y2="${ruleY}" stroke="#EEE5D6" stroke-opacity="0.38" stroke-width="1"/>`,
-    `  <text x="${cx}" y="${epY}" text-anchor="middle" fill="#EEE5D6" fill-opacity="0.58" font-family="Unifont, Noto Sans CJK SC, sans-serif" font-size="${epFontSize}" letter-spacing="5">${safeEpLabel}</text>`,
+    `  <text x="${cx}" y="${epY}" text-anchor="middle" fill="#EEE5D6" fill-opacity="0.62" font-family="Noto Sans SC, Noto Sans CJK SC, Unifont, sans-serif" font-size="${epFontSize}" letter-spacing="5">${safeEpLabel}</text>`,
     `  <line x1="${cx + ruleHalfGap}" y1="${ruleY}" x2="${cx + ruleHalfGap + ruleLen}" y2="${ruleY}" stroke="#EEE5D6" stroke-opacity="0.38" stroke-width="1"/>`,
     `</svg>`,
   ].join('\n');

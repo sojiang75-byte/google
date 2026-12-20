@@ -12,11 +12,13 @@ import type {
 export class PipelineTransientError extends Error {
   public readonly retryable = true;
   public readonly statusCode?: number;
+  public readonly retryAfterMs?: number;
 
-  constructor(message: string, statusCode?: number) {
+  constructor(message: string, statusCode?: number, retryAfterMs?: number) {
     super(message);
     this.name = 'PipelineTransientError';
     this.statusCode = statusCode;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -100,7 +102,14 @@ export async function executeWithExponentialBackoff<T>(
 
       const expDelay = baseDelayMs * 2 ** (attempt - 1);
       const jitter = Math.round(expDelay * jitterRatio * Math.random());
-      const delayMs = expDelay + jitter;
+      const hintDelayMs =
+        err instanceof PipelineTransientError &&
+        typeof err.retryAfterMs === 'number' &&
+        Number.isFinite(err.retryAfterMs) &&
+        err.retryAfterMs > 0
+          ? err.retryAfterMs
+          : 0;
+      const delayMs = Math.max(expDelay + jitter, hintDelayMs);
 
       options.onRetry?.(attempt, delayMs, err);
       await new Promise((resolve) => setTimeout(resolve, delayMs));

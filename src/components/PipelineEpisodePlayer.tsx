@@ -5,6 +5,8 @@ import {
   Copy,
   Download,
   Film,
+  RotateCcw,
+  Scissors,
   Sliders,
 } from 'lucide-react';
 import type { EpisodeCostSummary } from '../pipeline/cacheAndCost';
@@ -19,6 +21,7 @@ import type {
   PostProductionConfig,
   SubtitleDeliveryMode,
 } from '../pipeline/types';
+import { triggerIframeSafeDownload } from '../utils/chunkedMediaDownload';
 
 interface PipelineEpisodePlayerProps {
   episodeTitle: string;
@@ -29,6 +32,8 @@ interface PipelineEpisodePlayerProps {
   costSummary: EpisodeCostSummary;
   isPipelineRunning?: boolean;
   onApplyPostProduction: (nextConfig: PostProductionConfig) => Promise<void>;
+  onAutoTrimAllShots?: () => Promise<void>;
+  onResetAllShotTrims?: () => Promise<void>;
 }
 
 type DeliverableTab = 'mastering' | 'ledger' | 'srt' | 'houqi';
@@ -63,11 +68,20 @@ export const PipelineEpisodePlayer: React.FC<PipelineEpisodePlayerProps> = ({
   costSummary,
   isPipelineRunning = false,
   onApplyPostProduction,
+  onAutoTrimAllShots,
+  onResetAllShotTrims,
 }) => {
   const [activeTab, setActiveTab] = useState<DeliverableTab>('mastering');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [remastering, setRemastering] = useState(false);
   const [remasterSaved, setRemasterSaved] = useState(false);
+  const [trimmingAll, setTrimmingAll] = useState(false);
+  const [resettingTrims, setResettingTrims] = useState(false);
+  const [mp4DownloadPct, setMp4DownloadPct] = useState<number | null>(null);
+  const [zipDownloadPct, setZipDownloadPct] = useState<number | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [videoStreamError, setVideoStreamError] = useState(false);
+  const [videoReloadKey, setVideoReloadKey] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const resolvedConfig = useMemo(
@@ -134,6 +148,58 @@ export const PipelineEpisodePlayer: React.FC<PipelineEpisodePlayerProps> = ({
       setTimeout(() => setRemasterSaved(false), 2200);
     } finally {
       setRemastering(false);
+    }
+  };
+
+  const handleDownloadMasterMp4 = async () => {
+    if (!synthesis?.ffmpegRenderedMp4Url || mp4DownloadPct !== null) return;
+    setDownloadError(null);
+    setMp4DownloadPct(0);
+    const safeTitle =
+      episodeTitle.replace(/[^\w\u4e00-\u9fa5_-]/g, '_').replace(/_+/g, '_') ||
+      'episode_master';
+    try {
+      await triggerIframeSafeDownload(
+        `${synthesis.ffmpegRenderedMp4Url}?download=1&filename=${encodeURIComponent(
+          `${safeTitle}.mp4`
+        )}`,
+        `${safeTitle}.mp4`,
+        'video/mp4',
+        {
+          onProgress: (pct) => setMp4DownloadPct(pct),
+        }
+      );
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error ? err.message : '下载成片 MP4 失败，请重试'
+      );
+    } finally {
+      setTimeout(() => setMp4DownloadPct(null), 600);
+    }
+  };
+
+  const handleDownloadPostZip = async () => {
+    if (!synthesis || zipDownloadPct !== null) return;
+    setDownloadError(null);
+    setZipDownloadPct(0);
+    const safeTitle =
+      episodeTitle.replace(/[^\w\u4e00-\u9fa5_-]/g, '_').replace(/_+/g, '_') ||
+      'episode';
+    try {
+      await triggerIframeSafeDownload(
+        '/api/pipeline/export-post-zip',
+        `${safeTitle}_后期剪映工程包.zip`,
+        'application/zip',
+        {
+          onProgress: (pct) => setZipDownloadPct(pct),
+        }
+      );
+    } catch (err) {
+      setDownloadError(
+        err instanceof Error ? err.message : '导出剪映工程包失败，请重试'
+      );
+    } finally {
+      setTimeout(() => setZipDownloadPct(null), 600);
     }
   };
 
@@ -224,41 +290,61 @@ export const PipelineEpisodePlayer: React.FC<PipelineEpisodePlayerProps> = ({
               FFmpeg 母带合成成片（{aspectRatio} · 24fps）
             </div>
             {synthesis?.ffmpegRenderedMp4Url && (
-              <div className="flex items-center gap-3">
-                <a
-                  href={synthesis.ffmpegRenderedMp4Url}
-                  download={`${episodeTitle.replace(/[^\w\u4e00-\u9fa5_-]/g, '_')}.mp4`}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-950 whitespace-nowrap shrink-0"
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={mp4DownloadPct !== null}
+                  onClick={() => void handleDownloadMasterMp4()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>下载成片 MP4</span>
-                </a>
-                <span aria-hidden="true" className="text-slate-300">
-                  ·
-                </span>
-                <a
-                  href="/api/pipeline/export-post-zip"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-900 hover:text-slate-700 underline whitespace-nowrap shrink-0"
+                  <span>
+                    {mp4DownloadPct !== null
+                      ? `下载成片中 ${mp4DownloadPct}%`
+                      : '下载成片 MP4'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={zipDownloadPct !== null}
+                  onClick={() => void handleDownloadPostZip()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   <Archive className="h-3.5 w-3.5" />
-                  <span>导出剪映工程包 (.zip)</span>
-                </a>
+                  <span>
+                    {zipDownloadPct !== null
+                      ? `打包下载 ${zipDownloadPct}%`
+                      : '导出剪映工程包 (.zip)'}
+                  </span>
+                </button>
               </div>
             )}
           </div>
 
+          {downloadError && (
+            <div
+              role="alert"
+              className="px-3 py-2 bg-red-50 border border-red-200 rounded-md text-xs text-red-800"
+            >
+              {downloadError}
+            </div>
+          )}
+
           {synthesis?.ffmpegRenderedMp4Url ? (
             <div className="space-y-3">
-              <div className="bg-slate-950 rounded-md overflow-hidden flex items-center justify-center">
+              <div className="bg-slate-950 rounded-md overflow-hidden flex flex-col items-center justify-center">
                 <video
                   ref={videoRef}
-                  key={`${synthesis.ffmpegRenderedMp4Url}-${appliedSubtitleMode}`}
+                  key={`${synthesis.ffmpegRenderedMp4Url}-${appliedSubtitleMode}-${videoReloadKey}`}
                   src={synthesis.ffmpegRenderedMp4Url}
                   controls
                   playsInline
+                  preload="metadata"
+                  onLoadedData={() => setVideoStreamError(false)}
+                  onError={() => setVideoStreamError(true)}
                   className={
                     aspectRatio === '9:16'
-                      ? 'max-h-80 w-auto mx-auto'
+                      ? 'max-h-96 w-auto mx-auto'
                       : 'w-full aspect-video'
                   }
                 >
@@ -272,6 +358,21 @@ export const PipelineEpisodePlayer: React.FC<PipelineEpisodePlayerProps> = ({
                     />
                   )}
                 </video>
+                {videoStreamError && (
+                  <div className="w-full px-3 py-2 bg-slate-900 text-slate-200 text-xs flex items-center justify-between gap-2">
+                    <span>视频流连接波动，可重新加载分片流：</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoStreamError(false);
+                        setVideoReloadKey((k) => k + 1);
+                      }}
+                      className="px-2.5 py-1 bg-white text-slate-900 font-medium rounded hover:bg-slate-100 shrink-0"
+                    >
+                      重新加载视频
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Unboxed Zero-Pill Loudness & Color Mastering Telemetry */}
@@ -640,14 +741,72 @@ export const PipelineEpisodePlayer: React.FC<PipelineEpisodePlayerProps> = ({
                   工程包内含：分镜 MP4 + 独立 WAV + 双时间轴 SRT + duanju_warm_80.cube + 片名卡 HTML + houqi_render.py
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {synthesis && onAutoTrimAllShots && (
+                    <button
+                      type="button"
+                      disabled={
+                        isPipelineRunning ||
+                        remastering ||
+                        trimmingAll ||
+                        resettingTrims
+                      }
+                      onClick={async () => {
+                        setTrimmingAll(true);
+                        try {
+                          await onAutoTrimAllShots();
+                        } finally {
+                          setTrimmingAll(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Scissors className="h-3.5 w-3.5" />
+                      <span>
+                        {trimmingAll
+                          ? '正在全集智能精剪...'
+                          : '全集智能精剪 ($0)'}
+                      </span>
+                    </button>
+                  )}
+                  {synthesis && onResetAllShotTrims && (
+                    <button
+                      type="button"
+                      disabled={
+                        isPipelineRunning ||
+                        remastering ||
+                        trimmingAll ||
+                        resettingTrims
+                      }
+                      onClick={async () => {
+                        setResettingTrims(true);
+                        try {
+                          await onResetAllShotTrims();
+                        } finally {
+                          setResettingTrims(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>
+                        {resettingTrims ? '正在恢复原片...' : '恢复原片时长'}
+                      </span>
+                    </button>
+                  )}
                   {synthesis && (
-                    <a
-                      href="/api/pipeline/export-post-zip"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+                    <button
+                      type="button"
+                      disabled={zipDownloadPct !== null}
+                      onClick={() => void handleDownloadPostZip()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                     >
                       <Archive className="h-3.5 w-3.5" />
-                      <span>导出后期 / 剪映工程包 (.zip)</span>
-                    </a>
+                      <span>
+                        {zipDownloadPct !== null
+                          ? `正在导出工程包 ${zipDownloadPct}%...`
+                          : '导出后期 / 剪映工程包 (.zip)'}
+                      </span>
+                    </button>
                   )}
                   <button
                     type="button"

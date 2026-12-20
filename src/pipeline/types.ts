@@ -13,6 +13,7 @@ export type StageRunStatus =
 export type AdapterProviderId =
   | 'offline-simulator'
   | 'gemini-hybrid'
+  | 'minimax-h3'
   | 'custom-http';
 
 export interface VoicePersonaConfig {
@@ -38,6 +39,7 @@ export interface SceneAsset {
   name: string;
   lightingLock: string;
   axisLock: string;
+  surfaceLock?: string;
   backdropHex: string;
   referenceImageDataUrl: string;
   fingerprint?: string;
@@ -51,6 +53,8 @@ export interface PropAsset {
   aliases?: string[];
   materialAndScale: string;
   defaultOwnerId: string;
+  entryShotNumber?: number;
+  exitShotNumber?: number;
   referenceImageDataUrl?: string;
   fingerprint?: string;
 }
@@ -79,6 +83,7 @@ export interface ReferenceBindingSlot {
 export interface ConsistencyIssue {
   code:
     | 'MISSING_CHARACTER_REF'
+    | 'UNANCHORED_SVG_PLACEHOLDER'
     | 'MISSING_SCENE_LOCK'
     | 'MISSING_PROP_SCALE'
     | 'DIALOGUE_CAMERA_MOTION'
@@ -96,7 +101,9 @@ export interface StoryboardDiagnosticIssue {
     | 'SHOT_DURATION_OVER_LIMIT'
     | 'OPENING_HOOK_TOO_STATIC'
     | 'DIALOGUE_CAMERA_NOT_LOCKED'
-    | 'INNER_MONOLOGUE_MOUTH_CONFLICT';
+    | 'INNER_MONOLOGUE_MOUTH_CONFLICT'
+    | 'REVERSE_TRIGGER_TABLETOP_NEGATIVES'
+    | 'FLASH_CUT_OVER_TRIMMED';
   severity: 'warning' | 'info';
   shotNumbers: number[];
   message: string;
@@ -196,6 +203,8 @@ export interface PipelineShot {
   cameraMovement: string;
   focalLength: string;
   durationSec: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
   blocking: string;
   actionDescription: string;
   dialogue: string;

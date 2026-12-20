@@ -25,11 +25,24 @@ import {
   buildHouqiPlanObject,
   buildPostProductionZipBuffer,
   createDefaultPostProductionConfig,
+  detectSmartClipTrimWindow,
+  detectSpeechWindowSec,
+  extractPosterPngFromVideoMp4,
   renderMasterEpisodeWithFfmpeg,
   sanitizePostProductionConfig,
   shiftSrtTimestamps,
   type MasterSegmentInput,
 } from './postProduction.ts';
+import {
+  hasReverseTriggerNegativeClutter,
+  sanitizeAffirmativeAssetLockText,
+} from './promptDialects.ts';
+import {
+  computeEffectiveShotTrimWindow,
+  enforceShortDramaShotGuardrails,
+  isRasterImageDataUrl,
+  isSvgPlaceholderDataUrl,
+} from './shotGuardrails.ts';
 import {
   checkFfmpegAvailable,
   parseWavDurationSec,
@@ -74,6 +87,7 @@ export interface PipelineSnapshotPayload {
 
 export type ShotRerunMode =
   | 'save-only'
+  | 'remaster-trim-only'
   | 'smart-incremental'
   | 'force-image-video'
   | 'force-video-only'
@@ -176,6 +190,7 @@ export function createDefaultEpisodeProject(): EpisodeProject {
         name: '公园棋摊 · 日',
         lightingLock: '午后暖色侧光从画面右侧斜射，色温 3400K 树影层次分明',
         axisLock: '摄影机锁定棋桌南侧轴线，老何在左、小周在右，严禁越轴',
+        surfaceLock: '石质棋桌桌面除棋盘与当前在场锁定工单现金外全程平整净空',
         backdropHex: '#78350f',
         referenceImageDataUrl: buildDefaultSceneSvgDataUrl(
           '公园棋摊 · 日',
@@ -188,6 +203,7 @@ export function createDefaultEpisodeProject(): EpisodeProject {
         name: '老何家餐桌 · 晨',
         lightingLock: '清晨柔和窗光从画面左侧漫射，色温 4800K 柔和通透',
         axisLock: '摄影机固定餐桌正面偏右，小周坐左侧餐椅、阿兰站右侧门边',
+        surfaceLock: '浅木色餐桌桌面仅摆放两只白瓷早餐粥碗，其余桌面平整净空',
         backdropHex: '#1e293b',
         referenceImageDataUrl: buildDefaultSceneSvgDataUrl(
           '老何家餐桌 · 晨',
@@ -203,6 +219,8 @@ export function createDefaultEpisodeProject(): EpisodeProject {
         aliases: ['工单', '现金', '钞票', '单子'],
         materialAndScale: 'A5 折痕黄纸仓库工单与折叠百元纸币（约 15×21 厘米）',
         defaultOwnerId: 'CH-001',
+        entryShotNumber: 1,
+        exitShotNumber: 3,
         referenceImageDataUrl: buildDefaultPropSvgDataUrl(
           '替活工单与一沓现金',
           'A5 折痕黄纸仓库工单与折叠百元纸币（约 15×21 厘米）',
@@ -562,6 +580,7 @@ export class PipelineOrchestrator {
       visualQualityTier: sanitizeVisualQualityTier(
         this.project.config.visualQualityTier
       ),
+      episodeShots: this.project.shots,
     };
     for (const shot of this.project.shots) {
       compiledByShotId[shot.id] = compileShotConsistencyPayload(
@@ -686,6 +705,8 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
       sceneId: d.sceneId,
       characterIds: d.characterIds,
       speakerCharacterId: d.speakerCharacterId,
+      ...(d.propIds !== undefined ? { propIds: d.propIds } : {}),
+      ...(d.deliveryMode !== undefined ? { deliveryMode: d.deliveryMode } : {}),
       shotSize: d.shotSize,
       cameraAngle: d.cameraAngle,
       cameraMovement: d.cameraMovement,
@@ -881,6 +902,8 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
       sceneId: d.sceneId,
       characterIds: d.characterIds,
       speakerCharacterId: d.speakerCharacterId,
+      ...(d.propIds !== undefined ? { propIds: d.propIds } : {}),
+      ...(d.deliveryMode !== undefined ? { deliveryMode: d.deliveryMode } : {}),
       shotSize: d.shotSize,
       cameraAngle: d.cameraAngle,
       cameraMovement: d.cameraMovement,
@@ -936,7 +959,10 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         | 'seed'
         | 'simulateTransientFailures'
       >
-    >,
+    > & {
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
+    },
     rerunMode: ShotRerunMode = 'save-only'
   ): Promise<EpisodeProject> {
     const shot = this.project.shots.find((s) => s.id === shotId);
@@ -947,7 +973,51 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
       throw new Error('流水线正在执行中，请等待当前任务完成');
     }
 
-    Object.assign(shot, patch);
+    const { trimStartSec, trimEndSec, ...restPatch } = patch;
+    Object.assign(shot, restPatch);
+
+    if ('trimStartSec' in patch) {
+      if (
+        typeof trimStartSec === 'number' &&
+        Number.isFinite(trimStartSec) &&
+        trimStartSec > 0.02
+      ) {
+        shot.trimStartSec = Number(Math.max(0, trimStartSec).toFixed(2));
+      } else {
+        delete shot.trimStartSec;
+      }
+    }
+
+    if ('trimEndSec' in patch) {
+      if (
+        typeof trimEndSec === 'number' &&
+        Number.isFinite(trimEndSec) &&
+        trimEndSec > 0 &&
+        Math.abs(trimEndSec - shot.durationSec) > 0.02
+      ) {
+        const maxAllowedOut = Math.max(
+          shot.durationSec,
+          shot.trimEndSec ?? 0,
+          trimEndSec
+        );
+        shot.trimEndSec = Number(
+          Math.max(0.5, Math.min(maxAllowedOut, trimEndSec)).toFixed(2)
+        );
+      } else {
+        delete shot.trimEndSec;
+      }
+    }
+
+    if (rerunMode === 'remaster-trim-only') {
+      await this.synthesizeEpisode();
+      const trimWin = computeEffectiveShotTrimWindow(shot);
+      this.project.lastRunSummary = trimWin.isTrimmed
+        ? `镜头 #${shot.shotNumber} 无损精剪已生效（保留 ${trimWin.trimStartSec}s – ${trimWin.trimEndSec}s，净长 ${trimWin.trimmedDurationSec}s），母带与字幕已 $0 同步重混。`
+        : `镜头 #${shot.shotNumber} 已恢复原片完整时长（${trimWin.rawDurationSec}s），母带与字幕已 $0 同步重混。`;
+      this.saveAndBroadcast();
+      return this.project;
+    }
+
     this.saveAndBroadcast();
 
     if (rerunMode === 'save-only') {
@@ -965,6 +1035,373 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
 
     await this.runPipeline({ targetShotId: shotId, forceStages });
     return this.project;
+  }
+
+  public autoFixStoryboard(): EpisodeProject {
+    if (this.project.isRunning) {
+      throw new Error('流水线正在执行中，请等待当前任务完成后再自动修整分镜');
+    }
+
+    let purifiedLockCardCount = 0;
+    this.project.lockCard.scenes = this.project.lockCard.scenes.map((sc) => {
+      if (hasReverseTriggerNegativeClutter(sc.surfaceLock)) {
+        const cleaned = sanitizeAffirmativeAssetLockText(sc.surfaceLock);
+        purifiedLockCardCount += 1;
+        return {
+          ...sc,
+          surfaceLock:
+            cleaned ||
+            '桌面与台面全程保持平整净空，仅呈现当前镜头在场锁定道具原貌',
+        };
+      }
+      return sc;
+    });
+    this.project.lockCard.props = (this.project.lockCard.props ?? []).map(
+      (pr) => {
+        if (hasReverseTriggerNegativeClutter(pr.materialAndScale)) {
+          const cleaned = sanitizeAffirmativeAssetLockText(pr.materialAndScale);
+          if (cleaned) {
+            purifiedLockCardCount += 1;
+            return { ...pr, materialAndScale: cleaned };
+          }
+        }
+        return pr;
+      }
+    );
+
+    const taggedDrafts = this.project.shots.map((s) => ({
+      ...s,
+      __origId: s.id,
+    }));
+    const { shots: guarded, appliedFixes } = enforceShortDramaShotGuardrails(
+      taggedDrafts,
+      this.project.lockCard,
+      { allowSplit: true }
+    );
+    if (purifiedLockCardCount > 0) {
+      appliedFixes.push(
+        `已自动净空 ${purifiedLockCardCount} 项资产锁定卡中的反向触发杂物否定词`
+      );
+    }
+
+    let widenedFlashCutCount = 0;
+    const seenOrigIds = new Set<string>();
+    const maxAttempts = this.project.config.retryPolicy.maxAttempts;
+    const rebuilt: PipelineShot[] = guarded.map((item, idx) => {
+      const orig = this.project.shots.find((s) => s.id === item.__origId);
+      const isFirstHalfOrSame = orig && !seenOrigIds.has(item.__origId);
+      if (orig) {
+        seenOrigIds.add(item.__origId);
+      }
+
+      if (isFirstHalfOrSame && orig) {
+        const dialogueChanged = orig.dialogue.trim() !== item.dialogue.trim();
+        const curTrim = computeEffectiveShotTrimWindow(orig);
+        let fixedTrimOverride: {
+          trimStartSec?: number;
+          trimEndSec?: number;
+        } = {};
+        if (dialogueChanged) {
+          fixedTrimOverride = {
+            trimStartSec: undefined,
+            trimEndSec: undefined,
+          };
+        } else if (curTrim.isTrimmed && curTrim.trimmedDurationSec < 2.2) {
+          const widenedIn = Number(
+            Math.max(0, curTrim.trimEndSec - 2.75).toFixed(2)
+          );
+          widenedFlashCutCount += 1;
+          fixedTrimOverride = {
+            trimStartSec: widenedIn > 0.04 ? widenedIn : undefined,
+            trimEndSec: orig.trimEndSec,
+          };
+        }
+        return {
+          ...orig,
+          shotNumber: idx + 1,
+          sceneId: item.sceneId,
+          characterIds: item.characterIds,
+          speakerCharacterId: item.speakerCharacterId,
+          propIds: item.propIds,
+          deliveryMode: item.deliveryMode,
+          shotSize: item.shotSize,
+          cameraAngle: item.cameraAngle,
+          cameraMovement: item.cameraMovement,
+          focalLength: item.focalLength,
+          durationSec: item.durationSec,
+          ...fixedTrimOverride,
+          blocking: item.blocking,
+          actionDescription: item.actionDescription,
+          dialogue: item.dialogue,
+        };
+      }
+
+      return {
+        id: `shot-split-${Date.now().toString(36)}-${idx + 1}`,
+        shotNumber: idx + 1,
+        sceneId: item.sceneId,
+        characterIds: item.characterIds,
+        speakerCharacterId: item.speakerCharacterId,
+        deliveryMode: item.deliveryMode,
+        propIds:
+          item.propIds !== undefined
+            ? [...item.propIds]
+            : orig?.propIds
+              ? [...orig.propIds]
+              : undefined,
+        shotSize: item.shotSize,
+        cameraAngle: item.cameraAngle,
+        cameraMovement: item.cameraMovement,
+        focalLength: item.focalLength,
+        durationSec: item.durationSec,
+        blocking: item.blocking,
+        actionDescription: item.actionDescription,
+        dialogue: item.dialogue,
+        seed: (orig?.seed ?? 1000) + 500 + idx,
+        stages: {
+          image: createEmptyStageState('image', maxAttempts),
+          video: createEmptyStageState('video', maxAttempts),
+          tts: createEmptyStageState('tts', maxAttempts),
+          subtitle: createEmptyStageState('subtitle', maxAttempts),
+        },
+      };
+    });
+
+    if (widenedFlashCutCount > 0) {
+      appliedFixes.push(
+        `已恢复 ${widenedFlashCutCount} 个过短闪切镜头的反应与台词呼吸至 ≥2.75s`
+      );
+    }
+    this.project.shots = rebuilt;
+    this.project.lastRunSummary =
+      appliedFixes.length > 0
+        ? `已按短剧防乱铁律自动修整分镜（共 ${rebuilt.length} 镜）：${appliedFixes.join('；')}。`
+        : `当前 ${rebuilt.length} 个分镜已全部符合短剧防乱铁律（单镜 ≤10s、特写单人隔离、对白锁机位、景别交替），无需改动。`;
+    this.saveAndBroadcast();
+    return this.project;
+  }
+
+  public async autoTrimShotClip(
+    shotId: string,
+    remasterNow = true
+  ): Promise<{ project: EpisodeProject; reason: string }> {
+    if (this.project.isRunning) {
+      throw new Error('流水线正在执行中，请等待当前任务完成后再执行智能精剪');
+    }
+    const shot = this.project.shots.find((s) => s.id === shotId);
+    if (!shot) {
+      throw new Error(`未找到镜头 ${shotId}`);
+    }
+    const vidVer = shot.stages.video.versions.find(
+      (v) => v.versionId === shot.stages.video.activeVersionId
+    );
+    if (!vidVer?.mediaUrl || vidVer.mimeType !== 'video/mp4') {
+      throw new Error('当前镜头尚无 MP4 实拍成片，请先生成视频后再执行静帧/静音检测');
+    }
+    const vName = decodeURIComponent(path.basename(vidVer.mediaUrl));
+    const vResolved = this.mediaCache.resolveMediaFile(vName);
+    if (!vResolved || !fs.existsSync(vResolved.filePath)) {
+      throw new Error('未找到当前镜头的本地 MP4 缓存文件');
+    }
+
+    const detected = await detectSmartClipTrimWindow(
+      vResolved.filePath,
+      shot.durationSec,
+      shot.dialogue.trim().length > 0
+    );
+
+    const maxRawDur = Math.max(shot.durationSec, detected.rawDurationSec);
+    if (detected.trimStartSec > 0.04) {
+      shot.trimStartSec = Number(
+        Math.min(Math.max(0, maxRawDur - 1.2), detected.trimStartSec).toFixed(2)
+      );
+    } else {
+      delete shot.trimStartSec;
+    }
+
+    if (Math.abs(detected.trimEndSec - shot.durationSec) > 0.04) {
+      const minOut = (shot.trimStartSec ?? 0) + Math.min(1.2, maxRawDur);
+      shot.trimEndSec = Number(
+        Math.max(minOut, Math.min(maxRawDur, detected.trimEndSec)).toFixed(2)
+      );
+    } else {
+      delete shot.trimEndSec;
+    }
+
+    if (remasterNow) {
+      await this.synthesizeEpisode();
+    }
+    this.project.lastRunSummary = `镜头 #${shot.shotNumber} 智能静帧/静音精剪完成（$0）：${detected.reason}。`;
+    this.saveAndBroadcast();
+    return { project: this.project, reason: detected.reason };
+  }
+
+  public async autoTrimAllShots(): Promise<{
+    project: EpisodeProject;
+    trimmedCount: number;
+    details: Array<{ shotNumber: number; inSec: number; outSec: number; reason: string }>;
+  }> {
+    if (this.project.isRunning) {
+      throw new Error('流水线正在执行中，请等待当前任务完成后再执行全集智能精剪');
+    }
+    const details: Array<{
+      shotNumber: number;
+      inSec: number;
+      outSec: number;
+      reason: string;
+    }> = [];
+    let trimmedCount = 0;
+
+    for (const shot of this.project.shots) {
+      const vidOk =
+        shot.stages.video.status === 'succeeded' ||
+        shot.stages.video.status === 'cached';
+      if (!vidOk) continue;
+      try {
+        const res = await this.autoTrimShotClip(shot.id, false);
+        const inSec = shot.trimStartSec ?? 0;
+        const outSec = shot.trimEndSec ?? shot.durationSec;
+        if (inSec > 0.04 || outSec < shot.durationSec - 0.04) {
+          trimmedCount += 1;
+        }
+        details.push({
+          shotNumber: shot.shotNumber,
+          inSec,
+          outSec,
+          reason: res.reason,
+        });
+      } catch {
+        // Skip shots without local MP4 artifact
+      }
+    }
+
+    await this.synthesizeEpisode();
+    this.project.lastRunSummary = `全集智能静帧/静音精剪与母带重制完成（$0）：共扫描 ${details.length} 镜，精准优化 ${trimmedCount} 镜入出点节奏（保底 ≥2.75s 防闪切吞字）。`;
+    this.saveAndBroadcast();
+    return { project: this.project, trimmedCount, details };
+  }
+
+  public async resetAllShotTrims(): Promise<EpisodeProject> {
+    if (this.project.isRunning) {
+      throw new Error('流水线正在执行中，请等待当前任务完成后再恢复原片时长');
+    }
+    let clearedCount = 0;
+    for (const shot of this.project.shots) {
+      if (shot.trimStartSec !== undefined || shot.trimEndSec !== undefined) {
+        delete shot.trimStartSec;
+        delete shot.trimEndSec;
+        clearedCount += 1;
+      }
+    }
+    await this.synthesizeEpisode();
+    this.project.lastRunSummary = `已恢复全集 ${clearedCount} 个镜头的完整原片时长，母带与字幕已 $0 同步重混。`;
+    this.saveAndBroadcast();
+    return this.project;
+  }
+
+  public async promoteShotFrameToLockAnchor(params: {
+    shotId: string;
+    targetType: 'character' | 'scene' | 'prop';
+    targetId: string;
+    seekSec?: number;
+  }): Promise<EpisodeProject> {
+    if (this.project.isRunning) {
+      throw new Error('流水线正在执行中，请稍后再提取实拍锚点帧');
+    }
+    const shot = this.project.shots.find((s) => s.id === params.shotId);
+    if (!shot) {
+      throw new Error(`未找到镜头 ${params.shotId}`);
+    }
+
+    const dataUrl = await this.extractRasterAnchorDataUrlFromShot(
+      shot,
+      params.seekSec
+    );
+    if (!dataUrl) {
+      throw new Error('当前镜头尚无实拍 MP4 或位图首帧，无法提取为资产锁定参考图');
+    }
+
+    if (params.targetType === 'scene') {
+      const targetScene = this.project.lockCard.scenes.find(
+        (s) => s.id === params.targetId
+      );
+      if (!targetScene) {
+        throw new Error(`未找到场景 ${params.targetId}`);
+      }
+      targetScene.referenceImageDataUrl = dataUrl;
+      this.project.lockCard.updatedAt = new Date().toISOString();
+      this.project.lastRunSummary = `已从镜头 #${shot.shotNumber} 提取高清实拍帧并锁入场景「${targetScene.name}」，后续同场镜头将自动继承该环境视觉锚点。`;
+    } else if (params.targetType === 'prop') {
+      const targetProp = (this.project.lockCard.props ?? []).find(
+        (p) => p.id === params.targetId
+      );
+      if (!targetProp) {
+        throw new Error(`未找到关键道具 ${params.targetId}`);
+      }
+      targetProp.referenceImageDataUrl = dataUrl;
+      this.project.lockCard.updatedAt = new Date().toISOString();
+      this.project.lastRunSummary = `已从镜头 #${shot.shotNumber} 提取高清实拍帧并锁入道具「${targetProp.name}」，后续同道具镜头将自动继承该器皿视觉锚点。`;
+    } else {
+      const targetChar = this.project.lockCard.characters.find(
+        (c) => c.id === params.targetId
+      );
+      if (!targetChar) {
+        throw new Error(`未找到角色 ${params.targetId}`);
+      }
+      targetChar.referenceImageDataUrl = dataUrl;
+      this.project.lockCard.updatedAt = new Date().toISOString();
+      this.project.lastRunSummary = `已从镜头 #${shot.shotNumber} 提取高清实拍帧并锁入角色「${targetChar.tag}」，后续镜头将自动继承该人物面容服装锚点。`;
+    }
+
+    this.saveAndBroadcast();
+    return this.project;
+  }
+
+  private async extractRasterAnchorDataUrlFromShot(
+    shot: PipelineShot,
+    seekSec?: number
+  ): Promise<string | null> {
+    const vidVer = shot.stages.video.versions.find(
+      (v) => v.versionId === shot.stages.video.activeVersionId
+    );
+    if (vidVer?.mediaUrl && vidVer.mimeType === 'video/mp4') {
+      const vName = decodeURIComponent(path.basename(vidVer.mediaUrl));
+      const vResolved = this.mediaCache.resolveMediaFile(vName);
+      if (vResolved && fs.existsSync(vResolved.filePath)) {
+        const targetSeek =
+          typeof seekSec === 'number' && Number.isFinite(seekSec) && seekSec >= 0
+            ? seekSec
+            : Number(((shot.trimStartSec ?? 0) + 0.6).toFixed(2));
+        const pngBuf = await extractPosterPngFromVideoMp4(
+          vResolved.filePath,
+          this.runtimeDir,
+          targetSeek
+        );
+        if (pngBuf && pngBuf.length > 0) {
+          return `data:image/png;base64,${pngBuf.toString('base64')}`;
+        }
+      }
+    }
+
+    const imgVer = shot.stages.image.versions.find(
+      (v) => v.versionId === shot.stages.image.activeVersionId
+    );
+    if (
+      imgVer?.mediaUrl &&
+      (imgVer.mimeType === 'image/png' ||
+        imgVer.mimeType === 'image/jpeg' ||
+        imgVer.mimeType === 'image/webp')
+    ) {
+      const iName = decodeURIComponent(path.basename(imgVer.mediaUrl));
+      const iResolved = this.mediaCache.resolveMediaFile(iName);
+      if (iResolved && fs.existsSync(iResolved.filePath)) {
+        const buf = fs.readFileSync(iResolved.filePath);
+        if (buf.length > 0) {
+          return `data:${imgVer.mimeType};base64,${buf.toString('base64')}`;
+        }
+      }
+    }
+    return null;
   }
 
   public async selectStageVersion(
@@ -990,8 +1427,10 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
 
   public startBackgroundRun(options?: {
     targetShotId?: string;
+    targetShotIds?: string[];
     forceStages?: PipelineStageName[];
     forceAll?: boolean;
+    skipSynthesis?: boolean;
   }): boolean {
     if (this.project.isRunning || this.activeRunPromise) {
       return false;
@@ -1004,8 +1443,10 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
 
   public async runPipeline(options?: {
     targetShotId?: string;
+    targetShotIds?: string[];
     forceStages?: PipelineStageName[];
     forceAll?: boolean;
+    skipSynthesis?: boolean;
   }): Promise<EpisodeProject> {
     if (this.project.isRunning) {
       return this.project;
@@ -1020,12 +1461,22 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
     this.saveAndBroadcast();
 
     const provider = resolvePipelineProvider(this.project.config.providerId);
+    const effectiveVideoConcurrency =
+      this.project.config.providerId === 'minimax-h3'
+        ? Math.max(1, Math.min(2, this.project.config.concurrency.video))
+        : this.project.config.concurrency.video;
     const imgSem = new AsyncSemaphore(this.project.config.concurrency.image);
-    const vidSem = new AsyncSemaphore(this.project.config.concurrency.video);
+    const vidSem = new AsyncSemaphore(effectiveVideoConcurrency);
     const ttsSem = new AsyncSemaphore(this.project.config.concurrency.tts);
 
-    const targetShots = options?.targetShotId
-      ? this.project.shots.filter((s) => s.id === options.targetShotId)
+    const targetIdSet =
+      Array.isArray(options?.targetShotIds) && options.targetShotIds.length > 0
+        ? new Set(options.targetShotIds)
+        : options?.targetShotId
+          ? new Set([options.targetShotId])
+          : null;
+    const targetShots = targetIdSet
+      ? this.project.shots.filter((s) => targetIdSet.has(s.id))
       : this.project.shots;
 
     const forceList: PipelineStageName[] | undefined = options?.forceAll
@@ -1044,46 +1495,99 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         this.project.config.visualQualityTier
       );
 
-      await Promise.all(
-        targetShots.map(async (shot) => {
-          const compiled = compileShotConsistencyPayload(
-            shot,
-            this.project.lockCard,
-            this.project.config.providerId,
-            {
-              promptDialect: activeDialect,
-              visualQualityTier: activeVisualTier,
+      const executeSingleShot = async (shot: PipelineShot) => {
+        const compiled = compileShotConsistencyPayload(
+          shot,
+          this.project.lockCard,
+          this.project.config.providerId,
+          {
+            promptDialect: activeDialect,
+            visualQualityTier: activeVisualTier,
+            episodeShots: this.project.shots,
+          }
+        );
+
+        const dirty = determineDirtyOrPendingStages(shot, compiled, forceList);
+        if (dirty.length === 0) {
+          return;
+        }
+
+        for (const stName of dirty) {
+          shot.stages[stName].status = 'queued';
+          shot.stages[stName].lastError = null;
+          shot.stages[stName].maxAttempts =
+            this.project.config.retryPolicy.maxAttempts;
+        }
+        this.saveAndBroadcast();
+
+        // Visual branch (Image -> Video) and Audio branch (TTS -> Subtitle) run concurrently!
+        const visualBranch = async () => {
+          let keyframeBuffer: Buffer | null = null;
+
+          if (dirty.includes('image')) {
+            const res = await this.executeMediaStage({
+              shot,
+              stage: 'image',
+              inputHash: compiled.hashes.imageInputHash,
+              semaphore: imgSem,
+              forceBypassCache: Boolean(
+                forceList?.includes('image') &&
+                  options?.forceAll !== true &&
+                  options?.targetShotId
+              ),
+              generator: () =>
+                provider.generateKeyframeImage({
+                  shot,
+                  lockCard: this.project.lockCard,
+                  compiled,
+                  workDir: this.runtimeDir,
+                  customHttpEndpoint: this.project.config.customHttpEndpoint,
+                  promptDialect: activeDialect,
+                  visualQualityTier: activeVisualTier,
+                }),
+            });
+            if (!res.ok) {
+              failedStages += 1;
+              if (dirty.includes('video')) {
+                shot.stages.video.status = 'skipped';
+                shot.stages.video.lastError =
+                  '上游首帧生图未完成，已暂停本镜生视频';
+              }
+              return;
             }
-          );
-
-          const dirty = determineDirtyOrPendingStages(shot, compiled, forceList);
-          if (dirty.length === 0) {
-            return;
+            if (res.fromCache) cacheHitStages += 1;
+            else executedStages += 1;
+            keyframeBuffer = res.buffer;
+          } else {
+            // Load existing cached keyframe buffer for downstream video stage (unless it was auto-extracted from a prior video take)
+            const activeImgVer = shot.stages.image.versions.find(
+              (v) => v.versionId === shot.stages.image.activeVersionId
+            );
+            const isExtractedVideoPoster = Boolean(
+              activeImgVer?.summary?.includes('由实拍成片提取首帧缩略图')
+            );
+            if (!isExtractedVideoPoster) {
+              const hit = this.mediaCache.lookup(
+                'image',
+                shot.stages.image.inputHash
+              );
+              if (hit && fs.existsSync(hit.filePath)) {
+                keyframeBuffer = fs.readFileSync(hit.filePath);
+              }
+            }
           }
 
-          for (const stName of dirty) {
-            shot.stages[stName].status = 'queued';
-            shot.stages[stName].lastError = null;
-            shot.stages[stName].maxAttempts =
-              this.project.config.retryPolicy.maxAttempts;
-          }
-          this.saveAndBroadcast();
-
-          // Visual branch (Image -> Video) and Audio branch (TTS -> Subtitle) run concurrently!
-          const visualBranch = async () => {
-            let keyframeBuffer: Buffer | null = null;
-
-            if (dirty.includes('image')) {
-              const res = await this.executeMediaStage({
-                shot,
-                stage: 'image',
-                inputHash: compiled.hashes.imageInputHash,
-                semaphore: imgSem,
-                forceBypassCache: Boolean(
-                  forceList?.includes('image') && options?.forceAll !== true && options?.targetShotId
-                ),
-                generator: () =>
-                  provider.generateKeyframeImage({
+          if (dirty.includes('video')) {
+            const kf = keyframeBuffer ?? Buffer.from('<svg/>', 'utf8');
+            const res = await this.executeMediaStage({
+              shot,
+              stage: 'video',
+              inputHash: compiled.hashes.videoInputHash,
+              semaphore: vidSem,
+              forceBypassCache: false,
+              generator: () =>
+                provider.generateShotVideo(
+                  {
                     shot,
                     lockCard: this.project.lockCard,
                     compiled,
@@ -1091,126 +1595,303 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
                     customHttpEndpoint: this.project.config.customHttpEndpoint,
                     promptDialect: activeDialect,
                     visualQualityTier: activeVisualTier,
-                  }),
-              });
-              if (!res.ok) {
-                failedStages += 1;
-                if (dirty.includes('video')) {
-                  shot.stages.video.status = 'skipped';
-                  shot.stages.video.lastError = '上游首帧生图未完成，已暂停本镜生视频';
+                  },
+                  kf
+                ),
+            });
+            if (!res.ok) {
+              failedStages += 1;
+              return;
+            }
+            if (res.fromCache) cacheHitStages += 1;
+            else executedStages += 1;
+
+            // Upgrade schematic SVG shot thumbnail to a real extracted cinema poster PNG
+            const curImgVer = shot.stages.image.versions.find(
+              (v) => v.versionId === shot.stages.image.activeVersionId
+            );
+            const activeVidVer = shot.stages.video.versions.find(
+              (v) => v.versionId === shot.stages.video.activeVersionId
+            );
+            if (
+              activeVidVer?.mimeType === 'video/mp4' &&
+              activeVidVer.mediaUrl &&
+              (!curImgVer ||
+                curImgVer.mimeType === 'image/svg+xml' ||
+                curImgVer.summary.includes('由实拍成片提取首帧缩略图'))
+            ) {
+              const vName = decodeURIComponent(
+                path.basename(activeVidVer.mediaUrl)
+              );
+              const vResolved = this.mediaCache.resolveMediaFile(vName);
+              if (vResolved) {
+                const posterPng = await extractPosterPngFromVideoMp4(
+                  vResolved.filePath,
+                  this.runtimeDir,
+                  0.6
+                );
+                if (posterPng) {
+                  const posterHash = `poster_${compiled.hashes.videoInputHash}`;
+                  const storedPoster = this.mediaCache.put({
+                    stage: 'image',
+                    inputHash: posterHash,
+                    buffer: posterPng,
+                    mimeType: 'image/png',
+                    extension: 'png',
+                    standardCostUsd: 0,
+                    summary: '由实拍成片提取首帧缩略图（$0）',
+                  });
+                  const posterVer: StageArtifactVersion = {
+                    versionId: `v-image-poster-${Date.now()}-${Math.random()
+                      .toString(36)
+                      .slice(2, 6)}`,
+                    createdAt: new Date().toISOString(),
+                    inputHash: compiled.hashes.imageInputHash,
+                    providerId: this.project.config.providerId,
+                    seed: shot.seed,
+                    fromCache: false,
+                    costUsd: 0,
+                    durationMs: 1,
+                    mediaUrl: `/api/pipeline/media/${encodeURIComponent(
+                      storedPoster.fileName
+                    )}`,
+                    mimeType: 'image/png',
+                    summary: '由实拍成片提取首帧缩略图（$0）',
+                  };
+                  shot.stages.image.versions.unshift(posterVer);
+                  shot.stages.image.activeVersionId = posterVer.versionId;
+                  shot.stages.image.inputHash = compiled.hashes.imageInputHash;
                 }
-                return;
-              }
-              if (res.fromCache) cacheHitStages += 1;
-              else executedStages += 1;
-              keyframeBuffer = res.buffer;
-            } else {
-              // Load existing cached keyframe buffer for downstream video stage
-              const hit = this.mediaCache.lookup('image', shot.stages.image.inputHash);
-              if (hit && fs.existsSync(hit.filePath)) {
-                keyframeBuffer = fs.readFileSync(hit.filePath);
               }
             }
 
-            if (dirty.includes('video')) {
-              const kf = keyframeBuffer ?? Buffer.from('<svg/>', 'utf8');
-              const res = await this.executeMediaStage({
-                shot,
-                stage: 'video',
-                inputHash: compiled.hashes.videoInputHash,
-                semaphore: vidSem,
-                forceBypassCache: false,
-                generator: () =>
-                  provider.generateShotVideo(
-                    {
-                      shot,
-                      lockCard: this.project.lockCard,
-                      compiled,
-                      workDir: this.runtimeDir,
-                      customHttpEndpoint: this.project.config.customHttpEndpoint,
-                      promptDialect: activeDialect,
-                      visualQualityTier: activeVisualTier,
-                    },
-                    kf
-                  ),
-              });
-              if (!res.ok) {
-                failedStages += 1;
-                return;
+            // Auto-detect non-destructive smart trim window on newly rendered cloud MP4s (e.g. MiniMax H3)
+            if (
+              !res.fromCache &&
+              activeVidVer?.mimeType === 'video/mp4' &&
+              activeVidVer.mediaUrl &&
+              this.project.config.providerId === 'minimax-h3'
+            ) {
+              const vName = decodeURIComponent(
+                path.basename(activeVidVer.mediaUrl)
+              );
+              const vResolved = this.mediaCache.resolveMediaFile(vName);
+              if (vResolved && fs.existsSync(vResolved.filePath)) {
+                try {
+                  const detected = await detectSmartClipTrimWindow(
+                    vResolved.filePath,
+                    shot.durationSec,
+                    shot.dialogue.trim().length > 0
+                  );
+                  const maxRawDur = Math.max(
+                    shot.durationSec,
+                    detected.rawDurationSec
+                  );
+                  if (detected.trimStartSec > 0.04) {
+                    shot.trimStartSec = Number(
+                      Math.min(
+                        Math.max(0, maxRawDur - 1.2),
+                        detected.trimStartSec
+                      ).toFixed(2)
+                    );
+                  } else {
+                    delete shot.trimStartSec;
+                  }
+                  if (Math.abs(detected.trimEndSec - shot.durationSec) > 0.04) {
+                    const minOut =
+                      (shot.trimStartSec ?? 0) + Math.min(1.2, maxRawDur);
+                    shot.trimEndSec = Number(
+                      Math.max(
+                        minOut,
+                        Math.min(maxRawDur, detected.trimEndSec)
+                      ).toFixed(2)
+                    );
+                  } else {
+                    delete shot.trimEndSec;
+                  }
+                } catch {
+                  // Keep untrimmed default if ffprobe/ffmpeg inspection is unavailable
+                }
               }
-              if (res.fromCache) cacheHitStages += 1;
-              else executedStages += 1;
             }
-          };
+          }
+        };
 
-          const audioBranch = async () => {
-            const hasDialogue = shot.dialogue.trim().length > 0;
-            if (!hasDialogue) {
-              shot.stages.tts.status = 'skipped';
-              shot.stages.tts.inputHash = compiled.hashes.ttsInputHash;
-              shot.stages.tts.lastError = null;
-            } else if (dirty.includes('tts')) {
-              const res = await this.executeMediaStage({
-                shot,
-                stage: 'tts',
-                inputHash: compiled.hashes.ttsInputHash,
-                semaphore: ttsSem,
-                forceBypassCache: false,
-                generator: () =>
-                  provider.generateDialogueAudio({
-                    shot,
-                    lockCard: this.project.lockCard,
-                    compiled,
-                    workDir: this.runtimeDir,
-                    customHttpEndpoint: this.project.config.customHttpEndpoint,
-                  }),
-              });
-              if (!res.ok) {
-                failedStages += 1;
-                return;
-              }
-              if (res.fromCache) cacheHitStages += 1;
-              else executedStages += 1;
+        const audioBranch = async () => {
+          const hasDialogue = shot.dialogue.trim().length > 0;
+          if (!hasDialogue) {
+            shot.stages.tts.status = 'skipped';
+            shot.stages.tts.inputHash = compiled.hashes.ttsInputHash;
+            shot.stages.tts.lastError = null;
+          } else if (dirty.includes('tts')) {
+            const res = await this.executeMediaStage({
+              shot,
+              stage: 'tts',
+              inputHash: compiled.hashes.ttsInputHash,
+              semaphore: ttsSem,
+              forceBypassCache: false,
+              generator: () =>
+                provider.generateDialogueAudio({
+                  shot,
+                  lockCard: this.project.lockCard,
+                  compiled,
+                  workDir: this.runtimeDir,
+                  customHttpEndpoint: this.project.config.customHttpEndpoint,
+                }),
+            });
+            if (!res.ok) {
+              failedStages += 1;
+              return;
             }
+            if (res.fromCache) cacheHitStages += 1;
+            else executedStages += 1;
+          }
 
-            if (dirty.includes('subtitle')) {
-              const subHash = `${compiled.hashes.ttsInputHash}:${shot.durationSec}`;
-              const subVersion: StageArtifactVersion = {
-                versionId: `v-sub-${Date.now()}`,
-                createdAt: new Date().toISOString(),
-                inputHash: subHash,
-                providerId: this.project.config.providerId,
-                seed: shot.seed,
-                fromCache: false,
-                costUsd: 0,
-                durationMs: 1,
-                mediaUrl: '',
-                mimeType: 'text/plain',
-                summary: hasDialogue
-                  ? `字幕对齐：${shot.dialogue.trim()}`
-                  : '无台词空镜时间轴占位',
-              };
-              shot.stages.subtitle.status = 'succeeded';
-              shot.stages.subtitle.inputHash = subHash;
-              shot.stages.subtitle.attempts = 1;
-              shot.stages.subtitle.lastError = null;
-              shot.stages.subtitle.versions.unshift(subVersion);
-              shot.stages.subtitle.activeVersionId = subVersion.versionId;
-              shot.stages.subtitle.updatedAt = new Date().toISOString();
+          if (dirty.includes('subtitle')) {
+            const subHash = `${compiled.hashes.ttsInputHash}:${shot.durationSec}`;
+            const subVersion: StageArtifactVersion = {
+              versionId: `v-sub-${Date.now()}`,
+              createdAt: new Date().toISOString(),
+              inputHash: subHash,
+              providerId: this.project.config.providerId,
+              seed: shot.seed,
+              fromCache: false,
+              costUsd: 0,
+              durationMs: 1,
+              mediaUrl: '',
+              mimeType: 'text/plain',
+              summary: hasDialogue
+                ? `字幕对齐：${shot.dialogue.trim()}`
+                : '无台词空镜时间轴占位',
+            };
+            shot.stages.subtitle.status = 'succeeded';
+            shot.stages.subtitle.inputHash = subHash;
+            shot.stages.subtitle.attempts = 1;
+            shot.stages.subtitle.lastError = null;
+            shot.stages.subtitle.versions.unshift(subVersion);
+            shot.stages.subtitle.activeVersionId = subVersion.versionId;
+            shot.stages.subtitle.updatedAt = new Date().toISOString();
+          }
+        };
+
+        await Promise.all([visualBranch(), audioBranch()]);
+        this.saveAndBroadcast();
+      };
+
+      // Wave-1 Automatic Raster Visual Anchor Backfill:
+      // When starting a full episode run on a real visual model while Scenes or Solo Characters
+      // still hold SVG wireframe placeholders, run up to 3 earliest establishing/solo shots first
+      // and auto-lock their real PNG frames into the AssetLockCard before running downstream shots!
+      const isCloudVisualRun =
+        !options?.targetShotId &&
+        targetShots.length > 1 &&
+        (this.project.config.providerId === 'minimax-h3' ||
+          (this.project.config.providerId === 'gemini-hybrid' &&
+            activeVisualTier === 'multimodal-pro'));
+
+      const wave1AnchorShotIds = new Set<string>();
+      if (isCloudVisualRun) {
+        const coveredScenes = new Set<string>();
+        const coveredChars = new Set<string>();
+        for (const s of targetShots) {
+          if (wave1AnchorShotIds.size >= 3) break;
+          const sc = this.project.lockCard.scenes.find((x) => x.id === s.sceneId);
+          // Only auto-backfill scene plates from empty establishing shots (0 characters)
+          // so character bodies and transient tabletop props never pollute the scene reference plate!
+          if (
+            sc &&
+            s.characterIds.length === 0 &&
+            isSvgPlaceholderDataUrl(sc.referenceImageDataUrl) &&
+            !coveredScenes.has(sc.id)
+          ) {
+            wave1AnchorShotIds.add(s.id);
+            coveredScenes.add(sc.id);
+            continue;
+          }
+          if (s.characterIds.length === 1) {
+            const ch = this.project.lockCard.characters.find(
+              (x) => x.id === s.characterIds[0]
+            );
+            if (
+              ch &&
+              isSvgPlaceholderDataUrl(ch.referenceImageDataUrl) &&
+              !coveredChars.has(ch.id)
+            ) {
+              wave1AnchorShotIds.add(s.id);
+              coveredChars.add(ch.id);
             }
-          };
+          }
+        }
+      }
 
-          await Promise.all([visualBranch(), audioBranch()]);
+      let autoBackfilledAnchors = 0;
+      if (
+        wave1AnchorShotIds.size > 0 &&
+        wave1AnchorShotIds.size < targetShots.length
+      ) {
+        const wave1Shots = targetShots.filter((s) =>
+          wave1AnchorShotIds.has(s.id)
+        );
+        const wave2Shots = targetShots.filter(
+          (s) => !wave1AnchorShotIds.has(s.id)
+        );
+
+        this.project.lastRunSummary = `第 1 波视觉定锚：正在先行生成 ${wave1Shots.length} 个基准锚点镜头并自动回填实拍参考图...`;
+        this.saveAndBroadcast();
+
+        await Promise.all(wave1Shots.map(executeSingleShot));
+
+        for (const anchorShot of wave1Shots) {
+          const anchorDataUrl =
+            await this.extractRasterAnchorDataUrlFromShot(anchorShot);
+          if (!anchorDataUrl || !isRasterImageDataUrl(anchorDataUrl)) continue;
+
+          const sc = this.project.lockCard.scenes.find(
+            (x) => x.id === anchorShot.sceneId
+          );
+          if (
+            sc &&
+            anchorShot.characterIds.length === 0 &&
+            isSvgPlaceholderDataUrl(sc.referenceImageDataUrl)
+          ) {
+            sc.referenceImageDataUrl = anchorDataUrl;
+            autoBackfilledAnchors += 1;
+          }
+
+          if (anchorShot.characterIds.length === 1) {
+            const ch = this.project.lockCard.characters.find(
+              (x) => x.id === anchorShot.characterIds[0]
+            );
+            if (ch && isSvgPlaceholderDataUrl(ch.referenceImageDataUrl)) {
+              ch.referenceImageDataUrl = anchorDataUrl;
+              autoBackfilledAnchors += 1;
+            }
+          }
+        }
+
+        if (autoBackfilledAnchors > 0) {
+          this.project.lockCard.updatedAt = new Date().toISOString();
+          this.project.lastRunSummary = `已自动从首波镜头提取 ${autoBackfilledAnchors} 张实拍参考图回填至锁定卡，正在并发生成剩余 ${wave2Shots.length} 个镜头...`;
           this.saveAndBroadcast();
-        })
-      );
+        }
 
-      await this.synthesizeEpisode();
-
-      if (failedStages > 0) {
-        this.project.lastRunSummary = `执行结束：新生成 ${executedStages} 项，缓存复用 ${cacheHitStages} 项，仍有 ${failedStages} 项失败（可排查后点击「从断点续跑」）。`;
+        await Promise.all(wave2Shots.map(executeSingleShot));
       } else {
-        this.project.lastRunSummary = `流水线完成：新生成 ${executedStages} 项，SHA-256 缓存秒级复用 ${cacheHitStages} 项，全集字幕与成片已同步合成。`;
+        await Promise.all(targetShots.map(executeSingleShot));
+      }
+
+      if (!options?.skipSynthesis) {
+        await this.synthesizeEpisode();
+      }
+
+      const anchorNote =
+        autoBackfilledAnchors > 0
+          ? `（首波自动回填 ${autoBackfilledAnchors} 项实拍视觉锚点）`
+          : '';
+      if (failedStages > 0) {
+        this.project.lastRunSummary = `执行结束${anchorNote}：新生成 ${executedStages} 项，缓存复用 ${cacheHitStages} 项，仍有 ${failedStages} 项失败（可排查后点击「从断点续跑」）。`;
+      } else {
+        this.project.lastRunSummary = `流水线完成${anchorNote}：新生成 ${executedStages} 项，SHA-256 缓存秒级复用 ${cacheHitStages} 项，全集字幕与成片已同步合成。`;
       }
     } finally {
       this.project.isRunning = false;
@@ -1421,9 +2102,13 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         (v) => v.versionId === shot.stages.tts.activeVersionId
       );
 
+      const useNativeVideoAudio =
+        vidVer?.providerId === 'minimax-h3' &&
+        Boolean(ttsVer?.summary?.includes('母带直通保留原声'));
+
       let aFile: string | null = null;
       let actualAudioSec: number | null = null;
-      if (shot.dialogue.trim() && ttsVer?.mediaUrl) {
+      if (shot.dialogue.trim() && ttsVer?.mediaUrl && !useNativeVideoAudio) {
         const aName = decodeURIComponent(path.basename(ttsVer.mediaUrl));
         aFile = this.mediaCache.resolveMediaFile(aName)?.filePath ?? null;
         if (ttsVer.mediaDurationSec && ttsVer.mediaDurationSec > 0) {
@@ -1436,7 +2121,11 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         }
       }
 
-      const cal = calibrateSegmentDurationSec(shot.durationSec, actualAudioSec);
+      const trimWin = computeEffectiveShotTrimWindow(shot);
+      const cal = calibrateSegmentDurationSec(
+        trimWin.trimmedDurationSec,
+        actualAudioSec
+      );
       storyDurationsSec.push(cal.effectiveDurationSec);
 
       const storyStartSec = storyCursorSec;
@@ -1455,6 +2144,13 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
           (c) => c.id === shot.speakerCharacterId
         )?.tag ?? null;
 
+      const vResolved =
+        vidVer?.mediaUrl && vidVer.mimeType === 'video/mp4'
+          ? this.mediaCache.resolveMediaFile(
+              decodeURIComponent(path.basename(vidVer.mediaUrl))
+            )
+          : null;
+
       if (shot.dialogue.trim()) {
         const delivery = shot.deliveryMode ?? 'spoken';
         const modeTag =
@@ -1464,14 +2160,29 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
               ? '（画外音）'
               : '';
         const prefix = speaker ? `${speaker}${modeTag}：` : '';
-        const storySrtEndSec = Number(
+        let cueStartSec = storyStartSec;
+        let cueEndSec = Number(
           (storyStartSec + cal.subtitleEndOffsetSec).toFixed(3)
         );
+        if (useNativeVideoAudio && vResolved) {
+          const speechWin = await detectSpeechWindowSec(
+            vResolved.filePath,
+            cal.effectiveDurationSec,
+            shot.dialogue.trim().length,
+            trimWin.trimStartSec
+          );
+          cueStartSec = Number(
+            (storyStartSec + speechWin.startOffsetSec).toFixed(3)
+          );
+          cueEndSec = Number(
+            (storyStartSec + speechWin.endOffsetSec).toFixed(3)
+          );
+        }
         storySrtBlocks.push(
           `${srtIndex}\n${formatSrtTimestamp(
-            storyStartSec
+            cueStartSec
           )} --> ${formatSrtTimestamp(
-            storySrtEndSec
+            cueEndSec
           )}\n${prefix}${shot.dialogue.trim()}`
         );
         srtIndex += 1;
@@ -1482,7 +2193,7 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         shotNumber: shot.shotNumber,
         startSec: masterStartSec,
         endSec: masterEndSec,
-        plannedDurationSec: shot.durationSec,
+        plannedDurationSec: trimWin.trimmedDurationSec,
         audioDurationSec: actualAudioSec,
         durationExtendedByTts: cal.extendedByTts,
         imageUrl: imgVer?.mediaUrl ?? '',
@@ -1492,19 +2203,16 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         speakerTag: speaker,
       });
 
-      if (vidVer?.mediaUrl && vidVer.mimeType === 'video/mp4') {
-        const vName = decodeURIComponent(path.basename(vidVer.mediaUrl));
-        const vResolved = this.mediaCache.resolveMediaFile(vName);
-        if (vResolved) {
-          segmentMp4Files.push({
-            shotNumber: shot.shotNumber,
-            videoFile: vResolved.filePath,
-            audioFile: aFile,
-            plannedVideoSec: shot.durationSec,
-            effectiveDurationSec: cal.effectiveDurationSec,
-            extendedByTts: cal.extendedByTts,
-          });
-        }
+      if (vResolved) {
+        segmentMp4Files.push({
+          shotNumber: shot.shotNumber,
+          videoFile: vResolved.filePath,
+          audioFile: aFile,
+          trimStartSec: trimWin.trimStartSec,
+          plannedVideoSec: trimWin.trimmedDurationSec,
+          effectiveDurationSec: cal.effectiveDurationSec,
+          extendedByTts: cal.extendedByTts,
+        });
       }
     }
 
@@ -1604,22 +2312,35 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
         (v) => v.versionId === shot.stages.tts.activeVersionId
       );
 
+      const useNativeVideoAudio =
+        vidVer?.providerId === 'minimax-h3' &&
+        Boolean(ttsVer?.summary?.includes('母带直通保留原声'));
+
       let aFile: string | null = null;
       let actualAudioSec: number | null = null;
       if (shot.dialogue.trim() && ttsVer?.mediaUrl) {
         const aName = decodeURIComponent(path.basename(ttsVer.mediaUrl));
-        aFile = this.mediaCache.resolveMediaFile(aName)?.filePath ?? null;
-        if (aFile && fs.existsSync(aFile)) {
+        const resolvedWav =
+          this.mediaCache.resolveMediaFile(aName)?.filePath ?? null;
+        if (resolvedWav && fs.existsSync(resolvedWav)) {
           perShotRawWavFiles.push({
             shotNumber: shot.shotNumber,
-            filePath: aFile,
+            filePath: resolvedWav,
           });
-          actualAudioSec =
-            ttsVer.mediaDurationSec ?? parseWavDurationSec(fs.readFileSync(aFile));
+          if (!useNativeVideoAudio) {
+            aFile = resolvedWav;
+            actualAudioSec =
+              ttsVer.mediaDurationSec ??
+              parseWavDurationSec(fs.readFileSync(resolvedWav));
+          }
         }
       }
 
-      const cal = calibrateSegmentDurationSec(shot.durationSec, actualAudioSec);
+      const trimWin = computeEffectiveShotTrimWindow(shot);
+      const cal = calibrateSegmentDurationSec(
+        trimWin.trimmedDurationSec,
+        actualAudioSec
+      );
       if (vidVer?.mediaUrl && vidVer.mimeType === 'video/mp4') {
         const vName = decodeURIComponent(path.basename(vidVer.mediaUrl));
         const vResolved = this.mediaCache.resolveMediaFile(vName);
@@ -1628,7 +2349,8 @@ ${leadTag}站在远处树影后看着手机未接来电，神情凝重低声自�
             shotNumber: shot.shotNumber,
             videoFile: vResolved.filePath,
             audioFile: aFile,
-            plannedVideoSec: shot.durationSec,
+            trimStartSec: trimWin.trimStartSec,
+            plannedVideoSec: trimWin.trimmedDurationSec,
             effectiveDurationSec: cal.effectiveDurationSec,
             extendedByTts: cal.extendedByTts,
           });

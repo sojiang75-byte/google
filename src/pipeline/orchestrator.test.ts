@@ -116,3 +116,91 @@ test('WAV RIFF parser ignores trailing C2PA JUMBF metadata chunks and calibrateS
   assert.equal(calOverflow.effectiveDurationSec, 8.9);
   assert.equal(calOverflow.subtitleEndOffsetSec, 8.61);
 });
+
+test('autoFixStoryboard repairs chaotic shots and remaster-trim-only trims In/Out at $0 without dirtying videoInputHash', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'duanju-orch-trim-'));
+  try {
+    const orchestrator = new PipelineOrchestrator(tmpDir);
+
+    // Inject chaotic 18s multi-person close-up with moving camera on shot-1
+    await orchestrator.updateSingleShot(
+      'shot-1',
+      {
+        shotSize: '面部特写',
+        characterIds: ['CH-001', 'CH-002', 'CH-003'],
+        speakerCharacterId: 'CH-001',
+        cameraMovement: '缓慢推镜头',
+        durationSec: 18,
+        dialogue:
+          '一天，就一天，早上六点起晚上六点回；你把仓库这份工单替我干完，钱全归你。',
+      },
+      'save-only'
+    );
+
+    const fixedProj = orchestrator.autoFixStoryboard();
+    // Long multi-clause shot-1 was split into 2 compact <=10s shots, increasing total from 5 -> 6
+    assert.equal(fixedProj.shots.length, 6);
+    assert.ok(fixedProj.shots[0].durationSec <= 10);
+    assert.deepEqual(fixedProj.shots[0].characterIds, ['CH-001']);
+    assert.equal(fixedProj.shots[0].cameraMovement, '固定镜头');
+
+    await orchestrator.runPipeline();
+    const beforeTrimSnap = orchestrator.getSnapshot();
+    const totalBefore = beforeTrimSnap.project.synthesis?.totalDurationSec ?? 0;
+    const ledgerBefore = beforeTrimSnap.project.ledger.length;
+    const vidHashBefore =
+      beforeTrimSnap.project.shots[0].stages.video.inputHash;
+
+    // Non-destructively trim empty silent shot or trim shot-1 (let's make shot-1 silent or trim shorter than planned while > TTS)
+    const shot0Dur = beforeTrimSnap.project.shots[0].durationSec;
+    await orchestrator.updateSingleShot(
+      beforeTrimSnap.project.shots[0].id,
+      {
+        trimStartSec: 0.4,
+        trimEndSec: Number((shot0Dur - 0.6).toFixed(2)),
+      },
+      'remaster-trim-only'
+    );
+
+    const afterTrimSnap = orchestrator.getSnapshot();
+    // Zero model calls added ($0 local trim) and videoInputHash unchanged!
+    assert.equal(afterTrimSnap.project.ledger.length, ledgerBefore);
+    assert.equal(
+      afterTrimSnap.project.shots[0].stages.video.inputHash,
+      vidHashBefore
+    );
+    assert.equal(afterTrimSnap.project.shots[0].trimStartSec, 0.4);
+    assert.ok(
+      (afterTrimSnap.project.synthesis?.totalDurationSec ?? 0) <= totalBefore
+    );
+
+    // Verify trimEndSec > planned durationSec (e.g. 5.21s actual H3 clip on 5s planned shot) is preserved!
+    const targetId = afterTrimSnap.project.shots[1].id;
+    await orchestrator.updateSingleShot(
+      targetId,
+      { durationSec: 5, trimStartSec: 3.72, trimEndSec: 5.21 },
+      'save-only'
+    );
+    const snapOverDuration = orchestrator.getSnapshot();
+    const s1 = snapOverDuration.project.shots[1];
+    assert.equal(s1.trimEndSec, 5.21);
+
+    // Inject reverse-trigger clutter into lockCard & run autoFixStoryboard -> lockCard purified & 1.49s flash-cut widened to >=2.75s!
+    const dirtyLock = structuredClone(snapOverDuration.project.lockCard);
+    dirtyLock.scenes[0].surfaceLock =
+      '深色旧木台面净空，严禁摆放筷筒、醋瓶、调料瓶罐或不锈钢锅';
+    orchestrator.updateLockCard(dirtyLock);
+
+    const repaired = orchestrator.autoFixStoryboard();
+    assert.ok(!repaired.lockCard.scenes[0].surfaceLock?.includes('筷筒'));
+    const widenedShot = repaired.shots.find((sh) => sh.id === targetId);
+    assert.ok(widenedShot);
+    const widenedSpan =
+      (widenedShot.trimEndSec ?? widenedShot.durationSec) -
+      (widenedShot.trimStartSec ?? 0);
+    assert.ok(widenedSpan >= 2.74, `Expected widened clip >= 2.75s, got ${widenedSpan}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

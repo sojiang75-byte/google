@@ -94,6 +94,127 @@ export function rewriteNegativeToPositiveKeep(rawNegativeLock: string): {
   };
 }
 
+const REVERSE_TRIGGER_NEG_PREFIX_RE =
+  /(严禁|不要|绝无|禁止|切勿|不得|不可|无任何|此时无|不放|不摆)/;
+const REVERSE_TRIGGER_CLUTTER_NOUN_RE =
+  /(筷筒|调料|醋瓶|酱油|碗碟|多余|不锈钢|砂锅|卡式炉|炉架|托盘|水槽|杂物|锅具|瓶罐|面碗|茶杯|酒瓶|餐具)/;
+
+/**
+ * Detects whether an asset lock string (SceneAsset.surfaceLock or PropAsset.materialAndScale)
+ * contains negative clutter noun lists ("严禁摆放筷筒/醋瓶", "绝无不锈钢锅") that cause
+ * diffusion video cross-attention ("pink elephant" effect) to spawn those exact items on tabletops.
+ */
+export function hasReverseTriggerNegativeClutter(raw?: string | null): boolean {
+  if (!raw || !raw.trim()) return false;
+  return (
+    REVERSE_TRIGGER_NEG_PREFIX_RE.test(raw) &&
+    REVERSE_TRIGGER_CLUTTER_NOUN_RE.test(raw)
+  );
+}
+
+/**
+ * Strips reverse-trigger negative clutter clauses and parenthetical exclusions from
+ * SceneAsset.surfaceLock and PropAsset.materialAndScale across ALL prompt dialects
+ * (including h3-official `subject_definitions`), preserving only affirmative physical/material locks.
+ */
+export function sanitizeAffirmativeAssetLockText(raw?: string | null): string {
+  if (!raw) return '';
+  let out = raw.trim();
+  if (!out) return '';
+
+  // 1. Remove parenthetical negative clutter notes e.g. （绝无不锈钢锅、砂锅、炉架或托盘） / （台面此时无任何面碗）
+  out = out.replace(
+    /[（(][^（）()]*(?:严禁|不要|绝无|禁止|切勿|不得|不可|无任何|此时无|不放|不摆)[^（）()]*[）)]/g,
+    ''
+  );
+
+  // 2. Remove clause-level negative clutter enumerations e.g. ：除当前镜头...外，严禁在台面摆放筷筒...
+  out = out.replace(
+    /[：:；;，,]?\s*(?:除当前镜头[^。；;）)]*[，,]\s*)?(?:严禁|不要|绝无|禁止|切勿|不得|不可|无任何|台面此时无|此时无|无)[^。；;）)]*/g,
+    ''
+  );
+
+  out = out
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[，,；;：:\s]+|[，,；;：:\s]+$/g, '')
+    .trim();
+
+  return out;
+}
+
+/**
+ * Isolates the active character's spatial zone from `scene.axisLock` and prevents
+ * opposite-side kitchen/stove pot keywords from bleeding into customer-side reverse-angle close-ups.
+ */
+export function deriveSceneContextForCharacters(
+  scene: SceneAsset | null,
+  activeCharacters: CharacterAsset[],
+  allCharacters: CharacterAsset[]
+): {
+  effectiveAxisLock: string;
+  effectiveLightingLock: string;
+} {
+  if (!scene) {
+    return {
+      effectiveAxisLock: '',
+      effectiveLightingLock: '主光方向与色温全段恒定',
+    };
+  }
+  const rawAxis = scene.axisLock.trim();
+  let effectiveLightingLock = scene.lightingLock.trim();
+
+  if (activeCharacters.length !== 1 || allCharacters.length < 2) {
+    return {
+      effectiveAxisLock: rawAxis,
+      effectiveLightingLock,
+    };
+  }
+
+  const soloChar = activeCharacters[0];
+  const otherChars = allCharacters.filter((c) => c.id !== soloChar.id);
+  const soloTokens = [soloChar.tag, ...soloChar.aliases].filter(
+    (t) => t && t.trim().length >= 1
+  );
+  const otherTokens = otherChars.flatMap((c) =>
+    [c.tag, ...c.aliases].filter((t) => t && t.trim().length >= 1)
+  );
+
+  const axisClauses = rawAxis
+    .split(/[，,；;。]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let droppedOtherKitchenSide = false;
+  const keptClauses = axisClauses.filter((clause) => {
+    const mentionsSolo = soloTokens.some((tok) => clause.includes(tok));
+    const mentionsOther = otherTokens.some((tok) => clause.includes(tok));
+    if (mentionsOther && !mentionsSolo) {
+      if (/(台内|灶|厨|锅)/.test(clause)) {
+        droppedOtherKitchenSide = true;
+      }
+      return false;
+    }
+    return true;
+  });
+
+  const soloClauseText = keptClauses.join('，');
+  if (
+    droppedOtherKitchenSide ||
+    (/(木凳|台外|门侧|客侧)/.test(soloClauseText) &&
+      !/(台内|灶|煮面|锅)/.test(soloClauseText))
+  ) {
+    effectiveLightingLock = effectiveLightingLock
+      .replace(/(?:与|及|、|和)?蒸汽锅口/g, '')
+      .replace(/(?:与|及|、|和)?煮面锅口?/g, '')
+      .trim();
+  }
+
+  return {
+    effectiveAxisLock: keptClauses.join('，') || rawAxis,
+    effectiveLightingLock: effectiveLightingLock || scene.lightingLock.trim(),
+  };
+}
+
 function toPictureIndex(slotLabel: string, fallbackIdx: number): number {
   const m = /(\d+)/.exec(slotLabel);
   return m ? Number(m[1]) : fallbackIdx + 1;
@@ -242,18 +363,32 @@ export function compileDialectPromptsForSegment(params: {
     }
     if (slot.assetType === 'scene') {
       const sc = lockCard.scenes.find((s) => s.id === slot.assetId);
-      return `${picLabel} 是「${sc?.name ?? slot.assetId}」唯一场景参考图（只用空间布局、陈设与主光方向，忽略参考图内原有杂物人物）`;
+      const cleanScSurface = sanitizeAffirmativeAssetLockText(sc?.surfaceLock);
+      const surfaceNote = cleanScSurface
+        ? `；固定台面陈设：${cleanScSurface}`
+        : '';
+      return `${picLabel} 是「${sc?.name ?? slot.assetId}」唯一场景参考图（只用空间布局、陈设与主光方向${surfaceNote}，忽略参考图内原有杂物人物）`;
     }
     const pr = (lockCard.props ?? []).find((p) => p.id === slot.assetId);
+    const cleanPrSpec = sanitizeAffirmativeAssetLockText(pr?.materialAndScale);
     return `${picLabel} 是关键道具「${pr?.name ?? slot.assetId}」参考图（锁定形状材质与尺寸：${
-      pr?.materialAndScale || '恒定比例'
+      cleanPrSpec || '恒定比例'
     }，忽略白底）`;
   });
+
+  const sceneCtx = deriveSceneContextForCharacters(
+    primaryScene,
+    uniqueChars,
+    lockCard.characters
+  );
+  const cleanPrimarySurfaceLock = sanitizeAffirmativeAssetLockText(
+    primaryScene?.surfaceLock
+  );
 
   // 2. Shared Style, Blocking & Keep Clauses
   const styleBlock = `${lockCard.globalStyleLock.trim()}。${
     primaryScene
-      ? `${primaryScene.name}，${primaryScene.lightingLock.trim()}。`
+      ? `${primaryScene.name}，${sceneCtx.effectiveLightingLock}。`
       : '主光方向与色温全段恒定。'
   }`;
 
@@ -264,16 +399,25 @@ export function compileDialectPromptsForSegment(params: {
             const owner = lockCard.characters.find(
               (c) => c.id === p.defaultOwnerId
             )?.tag;
-            return `${p.name}（${p.materialAndScale || '尺寸恒定'}${
+            const cleanSpec = sanitizeAffirmativeAssetLockText(
+              p.materialAndScale
+            );
+            return `${p.name}（${cleanSpec || '尺寸恒定'}${
               owner ? `，归属${owner}` : ''
             }，不忽大忽小、不无故换手）`;
           })
           .join('；')}。`
       : '';
 
+  const surfaceLockClause = cleanPrimarySurfaceLock
+    ? `台面与陈设守恒：${cleanPrimarySurfaceLock}。`
+    : uniqueProps.length > 0
+      ? `台面与陈设守恒：平整空旷的桌面/台面上仅保留在场锁定道具（${uniqueProps.map((p) => p.name).join('、')}）原貌。`
+      : '';
+
   const blockingSummary = `${
-    primaryScene?.axisLock ? `${primaryScene.axisLock.trim()}。` : ''
-  }${items
+    sceneCtx.effectiveAxisLock ? `${sceneCtx.effectiveAxisLock}。` : ''
+  }${surfaceLockClause}${items
     .map((it) => it.normalizedBlocking.trim())
     .filter(Boolean)
     .filter((v, i, arr) => arr.indexOf(v) === i)
@@ -415,7 +559,7 @@ export function compileDialectPromptsForSegment(params: {
     `- 画质与摄影：${lockCard.aspectRatio} 电影构图，24fps，焦段组 ${focalSet}，有开口台词镜头严格固定机位`,
     `- 光影与环境：${
       primaryScene
-        ? `${primaryScene.name}，${primaryScene.lightingLock.trim()}`
+        ? `${primaryScene.name}，${sceneCtx.effectiveLightingLock}`
         : '统一自然主光与柔和漫射补光'
     }`,
     `- 音频与字幕：角色音色锁定（${voiceRoster}）；${keepInfo.functionalExclusions.join('，')}`,
@@ -449,7 +593,7 @@ export function compileDialectPromptsForSegment(params: {
 
   const seedanceShort = [
     `【风格】${lockCard.globalStyleLock.trim()}，${
-      primaryScene?.lightingLock.trim() ?? '自然漫射光'
+      primaryScene ? sceneCtx.effectiveLightingLock : '自然漫射光'
     }。`,
     shortRefSummary ? `【参考】${shortRefSummary}。` : '',
     `${totalDurationSec} 秒，${items.length} 个镜头。${seedanceShortSlices.join(' ')}`,
@@ -476,35 +620,67 @@ export function compileDialectPromptsForSegment(params: {
     if (slot.assetType === 'character') {
       const ch = lockCard.characters.find((c) => c.id === slot.assetId);
       subjectDefLines.push(
-        `${subjTag} is character "${ch?.tag ?? slot.assetId}" defined by ${picTag}. Use the upper portrait only for face identity, hairstyle, age and complexion. Use the lower front, side and back views only for body proportions and wardrobe (${
+        `${subjTag} is character "${ch?.tag ?? slot.assetId}" defined by ${picTag} (${
+          ch?.appearanceNote ?? 'locked appearance'
+        }). Preserve exact face identity, hairstyle, age, skin pores, and locked wardrobe (${
           ch?.wardrobeLock ?? 'locked costume'
-        }). The white background, split layout and repeated bodies are reference-only and never appear in the video.`
+        }). The plain studio portrait backdrop in ${picTag} is reference-only and never appears in the scene.`
       );
       retentionLines.push(
         `${picTag} -> ${subjTag}: fully_preserved (face identity, hairstyle, body proportions, wardrobe)`
       );
     } else if (slot.assetType === 'scene') {
       const sc = lockCard.scenes.find((s) => s.id === slot.assetId);
+      const scCtx = deriveSceneContextForCharacters(
+        sc ?? null,
+        uniqueChars,
+        lockCard.characters
+      );
+      const cleanScSurface = sanitizeAffirmativeAssetLockText(sc?.surfaceLock);
+      const surfaceEn = cleanScSurface
+        ? `; fixed bare tabletop & set-dressing lock: ${cleanScSurface}`
+        : '';
       subjectDefLines.push(
-        `${subjTag} is the fixed scene "${sc?.name ?? slot.assetId}" defined by ${picTag}: ${
-          sc?.axisLock ?? 'locked camera axis'
-        }; lighting lock: ${sc?.lightingLock ?? 'constant key light'}.`
+        `${subjTag} is the ONLY setting for this clip "${sc?.name ?? slot.assetId}" defined by ${picTag}: ${
+          scCtx.effectiveAxisLock || 'locked camera axis'
+        }; lighting lock: ${scCtx.effectiveLightingLock || 'constant key light'}${surfaceEn}. Never import indoor counters or furniture into outdoor streets.`
       );
       retentionLines.push(
-        `${picTag} -> ${subjTag}: partially_preserved (spatial layout, architectural props, key-light direction)`
+        `${picTag} -> ${subjTag}: partially_preserved (spatial layout, architectural environment, bare fixed tabletop surface, key-light direction)`
       );
     } else {
       const pr = (lockCard.props ?? []).find((p) => p.id === slot.assetId);
+      const cleanPrSpec = sanitizeAffirmativeAssetLockText(
+        pr?.materialAndScale
+      );
       subjectDefLines.push(
-        `${subjTag} is the key prop "${pr?.name ?? slot.assetId}" defined by ${picTag}, with constant material and physical scale (${
-          pr?.materialAndScale ?? 'fixed scale'
-        }) in every frame. Ignore white reference background.`
+        `${subjTag} is the key prop "${pr?.name ?? slot.assetId}" defined by ${picTag}, with constant geometry, material texture, and physical scale (${
+          cleanPrSpec || 'fixed scale'
+        }) in every frame — keep this exact object shape invariant.`
       );
       retentionLines.push(
-        `${picTag} -> ${subjTag}: fully_preserved (prop geometry, material texture, physical scale)`
+        `${picTag} -> ${subjTag}: fully_preserved (exact prop geometry, material texture, pattern, physical scale)`
       );
     }
   });
+
+  const inferVoicePersonaEn = (ch: CharacterAsset): string => {
+    const bio = `${ch.appearanceNote} ${ch.voiceConfig.stylePrompt} ${ch.voiceConfig.voiceId}`;
+    const isFemale =
+      /(女|姑娘|小姐|苏|Kore|Aoede|Zephyr|Leda)/i.test(bio) &&
+      !/(男|老汉|伯|叔|爷|警官|刑警)/.test(ch.appearanceNote);
+    const isElderly = /(6\d岁|7\d岁|老|银白|白发|沧桑|伯|爷)/.test(bio);
+    if (isFemale) {
+      return '26-year-old clear expressive Mandarin female voice';
+    }
+    if (isElderly) {
+      return '62-year-old warm weathered elderly Mandarin male voice';
+    }
+    return '32-year-old steady low-baritone Mandarin male voice';
+  };
+
+  const escapeRegex = (raw: string): string =>
+    raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   const replaceNamesWithSubjects = (cnText: string): string => {
     let out = cnText;
@@ -513,6 +689,25 @@ export function compileDialectPromptsForSegment(params: {
       if (mapped && ch.tag) {
         out = out.split(ch.tag).join(`${mapped.tag} (${ch.tag})`);
       }
+    }
+    for (const pr of uniqueProps) {
+      const mapped = assetIdToSubjectTag.get(pr.id);
+      if (!mapped) continue;
+      const tokens = Array.from(
+        new Set(
+          [pr.name.trim(), ...(pr.aliases ?? []).map((a) => a.trim())].filter(
+            (t) => t.length >= 2
+          )
+        )
+      ).sort((a, b) => b.length - a.length);
+      if (tokens.length === 0) continue;
+      const tokenRe = new RegExp(tokens.map(escapeRegex).join('|'), 'g');
+      out = out.replace(tokenRe, (matched) => `${mapped.tag} (${matched})`);
+      const collapseRe = new RegExp(
+        `${escapeRegex(mapped.tag)} \\(([^)]+)\\)\\s*${escapeRegex(mapped.tag)} \\(([^)]+)\\)`,
+        'g'
+      );
+      out = out.replace(collapseRe, `${mapped.tag} ($1$2)`);
     }
     return out;
   };
@@ -528,36 +723,52 @@ export function compileDialectPromptsForSegment(params: {
       item.shot.cameraMovement
     )}`;
 
-    const timeLead = idx === 0 ? '' : `At ${startTs}, Hard cut to `;
-    const blockingAndAction = replaceNamesWithSubjects(
+    const isSingleTake = items.length === 1;
+    const timeLead = isSingleTake
+      ? 'One continuous unbroken single-camera shot from 0.0s to the final frame (already framed in the target shot size on frame 1; STRICTLY ZERO mid-clip camera cuts, ZERO wide-to-closeup jumps, and ZERO tabletop insert cuts): '
+      : idx === 0
+        ? '[Shot 1] Single continuous unbroken camera take: '
+        : `[Shot ${idx + 1}] At ${startTs}, Hard cut to `;
+    const itemPropHoldClause =
+      item.activeProps.length > 0
+        ? `（台面/手中锁定在场道具：${item.activeProps
+            .map((p) => {
+              const mapped = assetIdToSubjectTag.get(p.id);
+              return mapped ? `${mapped.tag} (${p.name})` : p.name;
+            })
+            .join('、')}）`
+        : '';
+    const blockingAndAction = `${replaceNamesWithSubjects(
       `${item.normalizedBlocking.trim()}；${item.normalizedAction.trim()}`
-    );
+    )}${itemPropHoldClause}`;
 
-    let dialogueEn = 'All appearing subjects keep their mouths closed with natural breathing.';
+    let dialogueEn =
+      'Silent action/reaction beat: ALL appearing subjects keep their lips completely closed with natural breathing, zero spoken words.';
     const cleanText = item.shot.dialogue.trim();
     if (cleanText && item.speaker) {
       const spSubj = assetIdToSubjectTag.get(item.speaker.id);
       const spLabel = spSubj
-        ? `${spSubj.tag} (S${spSubj.subjectIdx} · ${item.speaker.tag})`
+        ? `${spSubj.tag} (${item.speaker.tag})`
         : item.speaker.tag;
+      const voicePersonaEn = inferVoicePersonaEn(item.speaker);
       const delivery: DialogueDeliveryMode = item.shot.deliveryMode ?? 'spoken';
 
       if (delivery === 'inner_monologue') {
-        dialogueEn = `Internal monologue voice-over by ${spLabel} (${item.speaker.voiceConfig.stylePrompt}), lips remain completely closed without mouth movement: <d>[Chinese] ${cleanText}</d>`;
+        dialogueEn = `Internal monologue voice-over by ${spLabel} (${voicePersonaEn}, ${item.speaker.voiceConfig.stylePrompt}), lips remain completely closed without mouth movement: <d>[Chinese] ${cleanText}</d>`;
       } else if (delivery === 'offscreen') {
-        dialogueEn = `Off-screen voice-over by ${spLabel} (${item.speaker.voiceConfig.stylePrompt}), nobody on screen opens their mouth: <d>[Chinese] ${cleanText}</d>`;
+        dialogueEn = `Off-screen voice-over by ${spLabel} (${voicePersonaEn}, ${item.speaker.voiceConfig.stylePrompt}), nobody on screen opens their mouth: <d>[Chinese] ${cleanText}</d>`;
       } else {
         const coStarSilence =
           item.silentCoStars.length > 0
-            ? ` While speaking, ${item.silentCoStars
+            ? ` Strictly ONLY ${spLabel} moves their lips to speak; ${item.silentCoStars
                 .map((c) => assetIdToSubjectTag.get(c.id)?.tag ?? c.tag)
-                .join(', ')} keep their mouths strictly closed and listen.`
-            : '';
-        dialogueEn = `${spLabel} speaks (${item.speaker.voiceConfig.stylePrompt}): <d>[Chinese] ${cleanText}</d>${coStarSilence}`;
+                .join(', ')} keep their mouths strictly closed and listen attentively.`
+            : ` Strictly ONLY ${spLabel} speaks on camera.`;
+        dialogueEn = `${spLabel} begins speaking promptly within the first 0.5 seconds in ${voicePersonaEn} (${item.speaker.voiceConfig.stylePrompt}) with natural lip-sync: <d>[Chinese] ${cleanText}</d>${coStarSilence}`;
       }
     }
 
-    return `[Shot ${idx + 1}] ${timeLead}${camEn}. ${blockingAndAction}. ${dialogueEn}`;
+    return `${timeLead}${camEn}. ${blockingAndAction}. ${dialogueEn}`;
   });
 
   const sceneSubj = primaryScene
@@ -569,6 +780,27 @@ export function compileDialectPromptsForSegment(params: {
           .map((c) => assetIdToSubjectTag.get(c.id)?.tag ?? c.tag)
           .join(' and ')
       : 'the main subject';
+  const propSubjectsList = uniqueProps.map((p) => {
+    const mapped = assetIdToSubjectTag.get(p.id);
+    return mapped ? `${mapped.tag} ("${p.name}")` : `"${p.name}"`;
+  });
+  const propSummaryClause =
+    propSubjectsList.length > 0
+      ? ` with locked props ${propSubjectsList.join(' and ')}`
+      : '';
+  const closeUpSceneContextClause =
+    primaryScene && !assetIdToSubjectTag.has(primaryScene.id)
+      ? ` Shallow depth-of-field background strictly preserves the exact same cozy narrow layout of "${primaryScene.name}" (${sceneCtx.effectiveAxisLock}) — NEVER morph the room into a large multi-table dining hall.`
+      : '';
+  const cleanSurfaceLockText = cleanPrimarySurfaceLock;
+  const tabletopPermanenceEn =
+    propSubjectsList.length > 0
+      ? ` STRICT TABLETOP & OBJECT PERMANENCE: Every table, counter, or desk surface remains clean, bare, uncluttered solid material holding ONLY ${propSubjectsList.join(', ')} in their exact <Picture> geometry, material texture, pattern, and physical scale${
+          cleanSurfaceLockText ? ` (${cleanSurfaceLockText})` : ''
+        } — keep the exact same vessel/object shape and bare surface across every frame without substituting or adding any unscripted items.`
+      : cleanSurfaceLockText
+        ? ` STRICT TABLETOP & OBJECT PERMANENCE: ${cleanSurfaceLockText} — every table or counter surface stays completely bare, smooth, and uncluttered across every frame with zero unscripted items.`
+        : ` STRICT TABLETOP & OBJECT PERMANENCE: Keep fixed furniture and tabletop surfaces bare, clean, and invariant across shots with zero unscripted items.`;
 
   const h3Official = [
     `subject_definitions:`,
@@ -577,7 +809,7 @@ export function compileDialectPromptsForSegment(params: {
       : '<Subject 1> is the primary subject in frame with consistent wardrobe and facial identity.',
     '',
     `summary:`,
-    `[reference generation] In ${sceneSubj} (${totalDurationSec}s, ${lockCard.aspectRatio}), ${charSubjectsText} perform a ${items.length}-shot dramatic sequence: ${purposeText || 'locked continuity performance'}.`,
+    `[reference generation] In ${sceneSubj}${propSummaryClause} (${totalDurationSec}s, ${lockCard.aspectRatio}), ${charSubjectsText} perform a focused ${items.length === 1 ? 'single continuous unbroken take' : `${items.length}-shot dramatic beat`}: ${purposeText || 'locked continuity performance'}.`,
     '',
     `retention_analysis:`,
     retentionLines.length > 0
@@ -585,9 +817,9 @@ export function compileDialectPromptsForSegment(params: {
       : '<Picture 1> -> <Subject 1>: fully_preserved (identity and wardrobe)',
     '',
     `detailed_description:`,
-    `Live-action cinema look (${lockCard.globalStyleLock.trim()}). Lighting stays constant across the entire clip (${
-      primaryScene?.lightingLock.trim() ?? 'soft natural directional key light'
-    }). Every human subject keeps a stable neutral complexion, fine natural pores, consistent exposure, and the exact same skin material at every angle. No on-screen text, no subtitles, no duplicate characters.`,
+    `Live-action 35mm Chinese cinema look (${lockCard.globalStyleLock.trim()}). Lighting stays constant across the entire clip (${
+      sceneCtx.effectiveLightingLock || 'soft natural directional key light'
+    }).${closeUpSceneContextClause} Every human subject keeps a stable neutral complexion, fine natural pores, bare natural hands (no unscripted gloves), consistent exposure, and the exact same spatial layout.${tabletopPermanenceEn} Empty private late-night setting with STRICTLY ZERO background strangers, ZERO unscripted diners, ZERO extra cooks, and ZERO passersby — ONLY ${charSubjectsText} may appear anywhere in frame. STRICTLY NO subtitles, NO captions, NO burned-in Chinese or English text overlays, NO watermarks, and NO duplicate characters anywhere in the frame.`,
     ...h3ShotParagraphs,
     '',
     `overall_soundscape:`,

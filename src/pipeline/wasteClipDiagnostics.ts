@@ -61,7 +61,7 @@ export const WASTE_LAYER_FILTER_TABS: Array<{
   id: 'all' | WastePromptLayerId;
   label: string;
 }> = [
-  { id: 'all', label: '全部 21 类' },
+  { id: 'all', label: '全部 22 类' },
   { id: 'reference', label: '参考与身份层' },
   { id: 'style', label: '画风与光影层' },
   { id: 'blocking', label: '站位与道具层' },
@@ -1052,4 +1052,88 @@ export const WASTE_CLIP_DIAGNOSTIC_RULES: WasteClipDiagnosticRule[] = [
       };
     },
   },
+  {
+    id: 'tabletop-clutter-morph',
+    index: 22,
+    primaryLayerGroup: 'blocking',
+    symptom: '桌台面上的东西乱变、多出瓶罐锅具',
+    targetLayersLabel: '站位 / 场景台面锁 / 道具驻留',
+    skillDiagnosisGuide:
+      '场景图台面必须净空无杂物；删掉站位里的「绝无筷筒/不锈钢锅/卡式炉」等反向触发否定词，改写为正向「空旷平整台面仅保留在场锁定道具」；已上桌道具跨镜持续勾选绑定，灶台/擦桌等非道具区显式设为无道具净空区。',
+    buildShotPrescription: (shot, lockCard) => {
+      const cleanedBlocking = shot.blocking
+        .replace(
+          /[（(][^（）()]*(?:绝无|严禁|不要|禁止|无任何)[^（）()]*[）)]/g,
+          ''
+        )
+        .trim();
+      const matchedProps = (lockCard.props ?? []).filter((p) => {
+        if (Array.isArray(shot.propIds)) return shot.propIds.includes(p.id);
+        const text = `${shot.blocking} ${shot.actionDescription} ${shot.dialogue}`;
+        return [p.name, ...(p.aliases ?? [])].some(
+          (tok) => Boolean(tok) && text.includes(tok)
+        );
+      });
+      const propClause =
+        matchedProps.length > 0
+          ? `平整净空的桌面/台面上仅保留${matchedProps.map((p) => p.name).join('与')}原貌`
+          : '桌面与台面全程平整空旷净空';
+      const { updated: nextBlocking } = appendClauseOnce(
+        cleanedBlocking,
+        propClause
+      );
+      return {
+        patch: {
+          blocking: nextBlocking,
+          propIds: matchedProps.map((p) => p.id),
+        },
+        appliedLayer: '站位与道具驻留层',
+        changeNote:
+          matchedProps.length > 0
+            ? `已剔除反向触发杂物词并显式锁定台面在场道具（${matchedProps.map((p) => p.name).join('、')}）`
+            : '已剔除反向触发杂物词并将本镜显式设为「无道具净空台面区」',
+      };
+    },
+    buildLockCardWriteback: (shot, lockCard) => {
+      const stripToxicNeg = (raw?: string) =>
+        (raw ?? '')
+          .replace(
+            /[（(][^（）()]*(?:严禁|不要|绝无|禁止|切勿|不得|不可|无任何|此时无)[^（）()]*[）)]/g,
+            ''
+          )
+          .replace(
+            /[：:；;，,]?\s*(?:除当前镜头[^。；;）)]*[，,]\s*)?(?:严禁|不要|绝无|禁止|切勿|不得|不可|无任何|台面此时无|此时无)[^。；;）)]*/g,
+            ''
+          )
+          .replace(/^[，,；;：:\s]+|[，,；;：:\s]+$/g, '')
+          .trim();
+
+      const clause =
+        '桌面与台面全程保持平整净空，仅呈现当前镜头在场锁定道具原貌';
+      let alreadyPresent = false;
+      const nextScenes = lockCard.scenes.map((sc) => {
+        if (sc.id !== shot.sceneId) return sc;
+        const purified = stripToxicNeg(sc.surfaceLock);
+        const strippedChanged = purified !== (sc.surfaceLock ?? '').trim();
+        const res = appendClauseOnce(purified, clause);
+        alreadyPresent = res.alreadyPresent && !strippedChanged;
+        return { ...sc, surfaceLock: res.updated };
+      });
+      const nextProps = (lockCard.props ?? []).map((pr) => {
+        const purifiedSpec = stripToxicNeg(pr.materialAndScale);
+        if (purifiedSpec && purifiedSpec !== pr.materialAndScale.trim()) {
+          alreadyPresent = false;
+          return { ...pr, materialAndScale: purifiedSpec };
+        }
+        return pr;
+      });
+      return {
+        nextLockCard: { ...lockCard, scenes: nextScenes, props: nextProps },
+        targetSection: `场景 ${shot.sceneId} 台面陈设恒定锁 + 道具材质正向化`,
+        writebackNote: `已剔除锁定卡内易触发模型凭空生成瓶罐锅具的否定杂物词，并写入「${shot.sceneId}」正向台面净空恒定锁`,
+        alreadyPresent,
+      };
+    },
+  },
 ];
+

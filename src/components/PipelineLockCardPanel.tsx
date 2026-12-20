@@ -8,6 +8,14 @@ import {
   computePropFingerprint,
   computeSceneFingerprint,
 } from '../pipeline/consistencyEngine';
+import {
+  hasReverseTriggerNegativeClutter,
+  sanitizeAffirmativeAssetLockText,
+} from '../pipeline/promptDialects';
+import {
+  inspectLockCardAnchorReadiness,
+  isRasterImageDataUrl,
+} from '../pipeline/shotGuardrails';
 import type {
   AssetLockCard,
   CharacterAsset,
@@ -54,6 +62,7 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
   }, [lockCard]);
 
   const isDirty = JSON.stringify(draft) !== JSON.stringify(lockCard);
+  const anchorReadiness = inspectLockCardAnchorReadiness(draft);
 
   const handleSave = async () => {
     setSaving(true);
@@ -162,6 +171,7 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
       name,
       lightingLock,
       axisLock: '摄影机锁定房间南侧轴线，严禁越轴跳切',
+      surfaceLock: '桌面与台面全程保持平整净空，仅呈现当前镜头在场锁定道具原貌',
       backdropHex: '#1e293b',
       referenceImageDataUrl: buildDefaultSceneSvgDataUrl(
         name,
@@ -224,6 +234,25 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
           <p className="text-xs text-slate-500 mt-0.5">
             每个镜头编译提示词时自动绑定出镜角色、场景与关键道具参考槽（@image1..N），归一化别名并施加多人同框旁听闭口锁
           </p>
+          <div className="mt-1.5 text-xs tabular-nums">
+            {anchorReadiness.allVisualAnchorsLocked ? (
+              <span className="text-emerald-700 font-medium">
+                实拍位图锚点已全量锁定（角色 {anchorReadiness.rasterCharacterCount}/
+                {draft.characters.length} · 场景 {anchorReadiness.rasterSceneCount}/
+                {draft.scenes.length} · 道具 {anchorReadiness.rasterPropCount}/
+                {(draft.props ?? []).length}）
+              </span>
+            ) : (
+              <span className="text-amber-700 font-medium">
+                视觉锚点提示：尚有矢量示意占位（
+                {[
+                  ...anchorReadiness.svgCharacterTags,
+                  ...anchorReadiness.svgSceneNames,
+                ].join('、')}
+                ）——可上传实拍图，或直接启动流水线由首波镜头自动提取实拍帧回填锁定
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
@@ -345,9 +374,21 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                    <span className="font-mono tabular-nums truncate">
-                      {char.id} · 指纹 {fp.slice(0, 10)}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <span
+                      title={`资产指纹 ${fp}`}
+                      className="font-mono tabular-nums whitespace-nowrap"
+                    >
+                      {char.id} ·{' '}
+                      {isRasterImageDataUrl(char.referenceImageDataUrl) ? (
+                        <span className="font-sans font-medium text-emerald-700">
+                          实拍位图已锁
+                        </span>
+                      ) : (
+                        <span className="font-sans font-medium text-amber-700">
+                          矢量示意占位
+                        </span>
+                      )}
                     </span>
                     <div className="flex items-center gap-2 shrink-0">
                       <label
@@ -558,6 +599,7 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
         <div className="divide-y divide-slate-200">
           {draft.scenes.map((scene, idx) => {
             const fp = computeSceneFingerprint(scene);
+            const imgBroken = Boolean(brokenImgIds[scene.id]);
             return (
               <div
                 key={scene.id}
@@ -565,38 +607,88 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
               >
                 <div className="lg:col-span-4 space-y-2">
                   <div className="aspect-[16/9] w-full bg-slate-900 rounded-md overflow-hidden flex items-center justify-center">
-                    {scene.referenceImageDataUrl ? (
+                    {scene.referenceImageDataUrl && !imgBroken ? (
                       <img
                         src={scene.referenceImageDataUrl}
                         alt={`${scene.name} 场景光位参考图`}
                         referrerPolicy="no-referrer"
+                        onError={() =>
+                          setBrokenImgIds((prev) => ({
+                            ...prev,
+                            [scene.id]: true,
+                          }))
+                        }
                         className="w-full h-full object-cover"
                       />
                     ) : (
                       <div className="text-xs text-slate-300">{scene.name}</div>
                     )}
                   </div>
-                  <div className="flex items-center justify-between text-xs text-slate-500">
-                    <span className="font-mono tabular-nums">
-                      {scene.id} · 指纹 {fp.slice(0, 10)}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={disabled}
-                      onClick={() =>
-                        updateScene(idx, {
-                          referenceImageDataUrl: buildDefaultSceneSvgDataUrl(
-                            scene.name,
-                            scene.lightingLock,
-                            scene.backdropHex
-                          ),
-                        })
-                      }
-                      className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <span
+                      title={`资产指纹 ${fp}`}
+                      className="font-mono tabular-nums whitespace-nowrap"
                     >
-                      <RefreshCw className="h-3 w-3" />
-                      <span>刷新场景板</span>
-                    </button>
+                      {scene.id} ·{' '}
+                      {isRasterImageDataUrl(scene.referenceImageDataUrl) ? (
+                        <span className="font-sans font-medium text-emerald-700">
+                          实拍位图已锁
+                        </span>
+                      ) : (
+                        <span className="font-sans font-medium text-amber-700">
+                          矢量示意占位
+                        </span>
+                      )}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <label
+                        htmlFor={`upload-scene-${scene.id}`}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-950 cursor-pointer whitespace-nowrap"
+                      >
+                        <Upload className="h-3 w-3" />
+                        <span>上传场景图</span>
+                        <input
+                          id={`upload-scene-${scene.id}`}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                          disabled={disabled}
+                          onChange={(e) =>
+                            handleUploadImage(e.target.files?.[0], (dataUrl) => {
+                              setBrokenImgIds((prev) => ({
+                                ...prev,
+                                [scene.id]: false,
+                              }));
+                              updateScene(idx, {
+                                referenceImageDataUrl: dataUrl,
+                              });
+                            })
+                          }
+                          className="sr-only"
+                        />
+                      </label>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          setBrokenImgIds((prev) => ({
+                            ...prev,
+                            [scene.id]: false,
+                          }));
+                          updateScene(idx, {
+                            referenceImageDataUrl: buildDefaultSceneSvgDataUrl(
+                              scene.name,
+                              scene.lightingLock,
+                              scene.backdropHex
+                            ),
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>刷新场景板</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -653,6 +745,46 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                       value={scene.axisLock}
                       onChange={(e) =>
                         updateScene(idx, { axisLock: e.target.value })
+                      }
+                      className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor={`scene-surface-${scene.id}`}
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        台面与固定陈设恒定锁（正向净空守恒，防止跨镜桌面多出瓶罐、锅具或器皿乱变）
+                      </label>
+                      {hasReverseTriggerNegativeClutter(scene.surfaceLock) && (
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() =>
+                            updateScene(idx, {
+                              surfaceLock:
+                                sanitizeAffirmativeAssetLockText(
+                                  scene.surfaceLock
+                                ) ||
+                                '桌面与台面全程保持平整净空，仅呈现当前镜头在场锁定道具原貌',
+                            })
+                          }
+                          className="text-[11px] font-medium text-amber-800 underline hover:text-amber-950"
+                        >
+                          一键转为正向净空描述（剥离反向触发杂物词）
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      id={`scene-surface-${scene.id}`}
+                      type="text"
+                      disabled={disabled}
+                      placeholder="例如：深色旧实木面台全程保持平整净空，仅呈现当前镜头在场锁定道具原貌"
+                      value={scene.surfaceLock ?? ''}
+                      onChange={(e) =>
+                        updateScene(idx, { surfaceLock: e.target.value })
                       }
                       className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
                     />
@@ -722,9 +854,21 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                      <span className="font-mono tabular-nums truncate">
-                        {prop.id} · 指纹 {fp.slice(0, 10)}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                      <span
+                        title={`资产指纹 ${fp}`}
+                        className="font-mono tabular-nums whitespace-nowrap"
+                      >
+                        {prop.id} ·{' '}
+                        {isRasterImageDataUrl(prop.referenceImageDataUrl) ? (
+                          <span className="font-sans font-medium text-emerald-700">
+                            实拍位图已锁
+                          </span>
+                        ) : (
+                          <span className="font-sans font-medium text-amber-700">
+                            矢量示意占位
+                          </span>
+                        )}
                       </span>
                       <div className="flex items-center gap-2 shrink-0">
                         <label
@@ -826,12 +970,33 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                     </div>
 
                     <div className="sm:col-span-2">
-                      <label
-                        htmlFor={`prop-scale-${prop.id}`}
-                        className="block text-xs font-medium text-slate-700 mb-1"
-                      >
-                        实际尺寸比例与材质锚点（防止道具在模型里忽大忽小或变形）
-                      </label>
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor={`prop-scale-${prop.id}`}
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          实际尺寸比例与材质锚点（防止道具在模型里忽大忽小或变形）
+                        </label>
+                        {hasReverseTriggerNegativeClutter(
+                          prop.materialAndScale
+                        ) && (
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => {
+                              const cleaned = sanitizeAffirmativeAssetLockText(
+                                prop.materialAndScale
+                              );
+                              if (cleaned) {
+                                updateProp(idx, { materialAndScale: cleaned });
+                              }
+                            }}
+                            className="text-[11px] font-medium text-amber-800 underline hover:text-amber-950"
+                          >
+                            一键剥离否定杂物词
+                          </button>
+                        )}
+                      </div>
                       <input
                         id={`prop-scale-${prop.id}`}
                         type="text"
@@ -845,8 +1010,8 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                       />
                     </div>
 
-                    <div className="sm:col-span-2 flex items-end justify-between gap-2">
-                      <div className="flex-1">
+                    <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                      <div className="sm:col-span-5">
                         <label
                           htmlFor={`prop-owner-${prop.id}`}
                           className="block text-xs font-medium text-slate-700 mb-1"
@@ -862,7 +1027,7 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                           }
                           className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
                         >
-                          <option value="">场景公共道具（不绑定特定持有人）</option>
+                          <option value="">场景公共台面道具（跨镜驻留）</option>
                           {draft.characters.map((ch) => (
                             <option key={ch.id} value={ch.id}>
                               {ch.id} · {ch.tag}
@@ -871,15 +1036,71 @@ export const PipelineLockCardPanel: React.FC<PipelineLockCardPanelProps> = ({
                         </select>
                       </div>
 
-                      <button
-                        type="button"
-                        disabled={disabled}
-                        aria-label={`移除道具 ${prop.name}`}
-                        onClick={() => handleRemoveProp(prop.id)}
-                        className="px-2.5 py-2 text-xs text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors shrink-0"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="sm:col-span-3">
+                        <label
+                          htmlFor={`prop-entry-${prop.id}`}
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          入场镜号（防提前穿帮）
+                        </label>
+                        <input
+                          id={`prop-entry-${prop.id}`}
+                          type="number"
+                          min={1}
+                          disabled={disabled}
+                          placeholder="自动推导"
+                          value={prop.entryShotNumber ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value.trim();
+                            updateProp(idx, {
+                              entryShotNumber:
+                                val === ''
+                                  ? undefined
+                                  : Math.max(1, Math.round(Number(val))),
+                            });
+                          }}
+                          className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label
+                          htmlFor={`prop-exit-${prop.id}`}
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          退场镜号（驻留截止）
+                        </label>
+                        <input
+                          id={`prop-exit-${prop.id}`}
+                          type="number"
+                          min={1}
+                          disabled={disabled}
+                          placeholder="至本场结束"
+                          value={prop.exitShotNumber ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value.trim();
+                            updateProp(idx, {
+                              exitShotNumber:
+                                val === ''
+                                  ? undefined
+                                  : Math.max(1, Math.round(Number(val))),
+                            });
+                          }}
+                          className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-slate-400"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-1 flex justify-end">
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          aria-label={`移除道具 ${prop.name}`}
+                          onClick={() => handleRemoveProp(prop.id)}
+                          className="px-2.5 py-2 text-xs text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors shrink-0"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

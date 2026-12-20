@@ -252,10 +252,153 @@ test('Module 1+: auto-matches PropAsset from shot text, allocates @image prop sl
   ];
 
   // Import evaluateStoryboardDiagnostics dynamically or test directly
-  return import('./consistencyEngine').then(({ evaluateStoryboardDiagnostics }) => {
-    const diags = evaluateStoryboardDiagnostics(badShots, lockWithProp);
-    assert.ok(diags.some((d) => d.code === 'CONSECUTIVE_SAME_SHOT_SIZE'));
-    assert.ok(diags.some((d) => d.code === 'LONG_DIALOGUE_NEEDS_REACTION_CUT'));
-    assert.ok(diags.some((d) => d.code === 'SHOT_DURATION_OVER_LIMIT'));
-  });
+  return import('./consistencyEngine').then(
+    ({ evaluateStoryboardDiagnostics, resolveStatefulPropsForShot }) => {
+      const diags = evaluateStoryboardDiagnostics(badShots, lockWithProp);
+      assert.ok(diags.some((d) => d.code === 'CONSECUTIVE_SAME_SHOT_SIZE'));
+      assert.ok(
+        diags.some((d) => d.code === 'LONG_DIALOGUE_NEEDS_REACTION_CUT')
+      );
+      assert.ok(diags.some((d) => d.code === 'SHOT_DURATION_OVER_LIMIT'));
+
+      // Stateful tabletop permanence test:
+      // PR-001 (IOU note) enters at Shot #1 on SC-001 counter; PR-002 (Yangchun noodle bowl) enters at Shot #9 on SC-001 counter.
+      const noodleLock: AssetLockCard = {
+        ...sampleLockCard,
+        scenes: [
+          {
+            ...sampleLockCard.scenes[0],
+            id: 'SC-001',
+            name: '深夜老面馆内',
+            surfaceLock:
+              '深色旧木面台台面保持净空，除当前已入场锁定道具外严禁摆放筷筒瓶罐或锅具',
+          },
+          {
+            ...sampleLockCard.scenes[0],
+            id: 'SC-002',
+            name: '面馆门外青石街口',
+          },
+        ],
+        props: [
+          {
+            id: 'PR-001',
+            name: '泛黄旧折纸借条与折叠纸钞',
+            aliases: ['借条', '条子', '钞票'],
+            materialAndScale: '7×10厘米泛黄折纸借条',
+            defaultOwnerId: 'CH-002',
+            entryShotNumber: 1,
+            exitShotNumber: 13,
+            referenceImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          },
+          {
+            id: 'PR-002',
+            name: '青花瓷碗热气阳春面',
+            aliases: ['青花瓷碗', '阳春面', '面碗'],
+            materialAndScale: '直径18厘米白底青花瓷碗',
+            defaultOwnerId: 'CH-001',
+            entryShotNumber: 9,
+            referenceImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+          },
+        ],
+      };
+
+      const epShots: PipelineShot[] = [
+        {
+          ...sampleShot,
+          id: 's1',
+          shotNumber: 1,
+          sceneId: 'SC-001',
+          shotSize: '中景',
+          propIds: ['PR-001'],
+          blocking: '木面台前，林晚将借条放在空木台面上',
+          actionDescription: '按住借条',
+          dialogue: '',
+        },
+        {
+          ...sampleShot,
+          id: 's6',
+          shotNumber: 6,
+          sceneId: 'SC-001',
+          shotSize: '全景',
+          blocking: '木面台正面全景，两人在面台两侧',
+          actionDescription: '把钞票轻轻推回',
+          dialogue: '',
+        },
+        {
+          ...sampleShot,
+          id: 's8',
+          shotNumber: 8,
+          sceneId: 'SC-001',
+          shotSize: '近景',
+          propIds: [],
+          blocking: '陈叔在蒸汽面灶前侧身捞面',
+          actionDescription: '握竹漏勺捞面',
+          dialogue: '面马上好。',
+        },
+        {
+          ...sampleShot,
+          id: 's9',
+          shotNumber: 9,
+          sceneId: 'SC-001',
+          shotSize: '中景',
+          blocking: '木面台中央，陈叔将青花瓷碗阳春面稳稳推至台面',
+          actionDescription: '推碗上台面',
+          dialogue: '',
+        },
+        {
+          ...sampleShot,
+          id: 's12',
+          shotNumber: 12,
+          sceneId: 'SC-001',
+          shotSize: '近景',
+          propIds: ['PR-001'],
+          blocking: '林晚在木台上方展开泛黄旧折纸借条',
+          actionDescription: '翻看借条背面',
+          dialogue: '',
+        },
+        {
+          ...sampleShot,
+          id: 's16',
+          shotNumber: 16,
+          sceneId: 'SC-002',
+          shotSize: '全景',
+          blocking: '街口全景，走出木门',
+          actionDescription: '走入雨巷',
+          dialogue: '',
+        },
+      ];
+
+      // Shot #6 (before #9): carries forward PR-001 on counter, blocks PR-002!
+      assert.deepEqual(
+        resolveStatefulPropsForShot(epShots[1], epShots, noodleLock).map(
+          (p) => p.id
+        ),
+        ['PR-001']
+      );
+      // Shot #8 (explicit propIds: [] at stove): binds zero props
+      assert.deepEqual(
+        resolveStatefulPropsForShot(epShots[2], epShots, noodleLock),
+        []
+      );
+      // Shot #9 (noodle bowl served onto counter): binds BOTH PR-001 and PR-002
+      assert.deepEqual(
+        resolveStatefulPropsForShot(epShots[3], epShots, noodleLock).map(
+          (p) => p.id
+        ),
+        ['PR-001', 'PR-002']
+      );
+      // Shot #12 (unfolding PR-001 at counter after #9): co-present PR-002 is preserved so bowl never morphs into a metal pot!
+      assert.deepEqual(
+        resolveStatefulPropsForShot(epShots[4], epShots, noodleLock).map(
+          (p) => p.id
+        ),
+        ['PR-001', 'PR-002']
+      );
+      // Shot #16 (outdoor SC-002): zero indoor tabletop props leak outdoors
+      assert.deepEqual(
+        resolveStatefulPropsForShot(epShots[5], epShots, noodleLock),
+        []
+      );
+    }
+  );
 });

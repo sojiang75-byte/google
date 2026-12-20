@@ -147,3 +147,183 @@ test('compileEpisodeMaterialSegments merges shots into <=15s same-scene speak/li
   assert.equal(conflictSegs.length, 2);
   assert.ok(conflictSegs[1].splitReason.includes('说/听口型模式切换'));
 });
+
+test('H3 official dialect wires <Subject K> inline for co-present props and enforces tabletop object permanence on close-ups', () => {
+  const project = createDefaultEpisodeProject();
+  project.lockCard.scenes[0].surfaceLock =
+    '深色旧木台面除锁定道具外完全净空，无筷筒瓶罐或锅具';
+  project.lockCard.props = [
+    {
+      id: 'PR-001',
+      name: '泛黄旧折纸借条',
+      aliases: ['借条', '条子'],
+      materialAndScale: '7×10厘米旧纸借条',
+      defaultOwnerId: 'CH-002',
+      entryShotNumber: 1,
+      referenceImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    },
+    {
+      id: 'PR-002',
+      name: '青花瓷碗热气阳春面',
+      aliases: ['青花瓷碗', '阳春面'],
+      materialAndScale: '18厘米白底青花瓷碗',
+      defaultOwnerId: 'CH-001',
+      entryShotNumber: 2,
+      referenceImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    },
+  ];
+
+  const shotA: PipelineShot = {
+    ...project.shots[0],
+    shotNumber: 1,
+    characterIds: ['CH-002'],
+    speakerCharacterId: null,
+    shotSize: '中景',
+    blocking: '小周站在木面台前将借条按在台面上',
+    actionDescription: '压住借条',
+    dialogue: '',
+  };
+  const shotB: PipelineShot = {
+    ...project.shots[1],
+    shotNumber: 2,
+    characterIds: ['CH-002'],
+    speakerCharacterId: null,
+    shotSize: '近景',
+    blocking: '小周在木面台前展开借条，旁边放着青花瓷碗阳春面',
+    actionDescription: '翻看借条背面',
+    dialogue: '',
+  };
+
+  const compiledB = compileShotConsistencyPayload(
+    shotB,
+    project.lockCard,
+    'minimax-h3',
+    {
+      promptDialect: 'h3-official',
+      episodeShots: [shotA, shotB],
+    }
+  );
+
+  // On minimax-h3 close-up ('近景'), wide scene plate is omitted -> @image1=CH-002, @image2=PR-001, @image3=PR-002
+  assert.deepEqual(
+    compiledB.referenceSlots.map((s) => `${s.slotLabel}:${s.assetId}`),
+    ['@image1:CH-002', '@image2:PR-001', '@image3:PR-002']
+  );
+
+  const h3 = compiledB.compiledVideoPrompt;
+  assert.ok(h3.includes('with locked props <Subject 2>'));
+  assert.ok(h3.includes('and <Subject 3>'));
+  assert.ok(h3.includes('STRICT TABLETOP & OBJECT PERMANENCE:'));
+  assert.ok(
+    h3.includes(
+      'keep the exact same vessel/object shape and bare surface across every frame'
+    )
+  );
+  // Pink-elephant negative nouns ("筷筒瓶罐或锅具") are stripped from diffusion prompt
+  assert.ok(!h3.includes('筷筒'));
+  assert.ok(h3.includes('Shallow depth-of-field background strictly preserves the exact same cozy narrow layout'));
+  // Adjacent alias tokens "青花瓷碗" + "阳春面" collapse cleanly into a single <Subject 3> tag
+  assert.ok(h3.includes('<Subject 3> (青花瓷碗阳春面)'));
+});
+
+test('sanitizeAffirmativeAssetLockText and deriveSceneContextForCharacters prevent pink-elephant clutter and 180-axis kitchen bleed across all dialects', async () => {
+  const {
+    deriveSceneContextForCharacters,
+    hasReverseTriggerNegativeClutter,
+    sanitizeAffirmativeAssetLockText,
+  } = await import('./promptDialects');
+
+  const dirtySurface =
+    '深色油润旧木面台固定为画面中轴分界，除剧本显式点名道具外台面完全净空，严禁在台面摆放筷筒、调料瓶罐、醋瓶、多余碗碟或汤锅。';
+  const dirtyProp =
+    '口径18厘米的白底青花浅边瓷碗，盛清亮浅琥珀色面汤（绝无不锈钢锅、砂锅、炉架或托盘）。';
+
+  assert.equal(hasReverseTriggerNegativeClutter(dirtySurface), true);
+  assert.equal(hasReverseTriggerNegativeClutter(dirtyProp), true);
+
+  const cleanSurface = sanitizeAffirmativeAssetLockText(dirtySurface);
+  const cleanProp = sanitizeAffirmativeAssetLockText(dirtyProp);
+  assert.equal(hasReverseTriggerNegativeClutter(cleanSurface), false);
+  assert.equal(hasReverseTriggerNegativeClutter(cleanProp), false);
+  assert.ok(!cleanSurface.includes('筷筒'));
+  assert.ok(!cleanSurface.includes('醋瓶'));
+  assert.ok(!cleanProp.includes('不锈钢锅'));
+  assert.ok(!cleanProp.includes('砂锅'));
+
+  const project = createDefaultEpisodeProject();
+  project.lockCard.characters[0].tag = '陈叔';
+  project.lockCard.characters[1].tag = '林晚';
+  project.lockCard.scenes[0] = {
+    ...project.lockCard.scenes[0],
+    id: 'SC-001',
+    name: '老陈记深夜面馆',
+    axisLock: '陈叔固定在画面左侧面台内，林晚固定在画面右侧面台外圆凳处',
+    lightingLock: '暖黄白炽吊灯主光，蒸汽锅口微弱暖白底光，门外深蓝冷色雨夜环境反差',
+    surfaceLock: dirtySurface,
+  };
+  project.lockCard.props = [
+    {
+      id: 'PR-002',
+      name: '青花瓷碗热气阳春面',
+      aliases: ['阳春面'],
+      materialAndScale: dirtyProp,
+      defaultOwnerId: 'CH-001',
+      entryShotNumber: 1,
+      referenceImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    },
+  ];
+
+  // Single-character customer close-up (林晚 CH-002): strips opposite-side 陈叔 & 蒸汽锅口
+  const ctxSingleCustomer = deriveSceneContextForCharacters(
+    project.lockCard.scenes[0],
+    [project.lockCard.characters[1]],
+    project.lockCard.characters
+  );
+  assert.ok(ctxSingleCustomer.effectiveAxisLock.includes('林晚'));
+  assert.ok(!ctxSingleCustomer.effectiveAxisLock.includes('陈叔'));
+  assert.ok(!ctxSingleCustomer.effectiveLightingLock.includes('蒸汽锅口'));
+
+  // Two-character shot preserves full 180-axis and lighting
+  const ctxTwoShot = deriveSceneContextForCharacters(
+    project.lockCard.scenes[0],
+    [project.lockCard.characters[0], project.lockCard.characters[1]],
+    project.lockCard.characters
+  );
+  assert.ok(ctxTwoShot.effectiveAxisLock.includes('陈叔'));
+  assert.ok(ctxTwoShot.effectiveAxisLock.includes('林晚'));
+  assert.ok(ctxTwoShot.effectiveLightingLock.includes('蒸汽锅口'));
+
+  // Compile single-character 中近景 shot on minimax-h3: wide scene ref omitted & zero banned nouns in ANY dialect (including subject_definitions!)
+  const customerMedCloseShot: PipelineShot = {
+    ...project.shots[0],
+    shotNumber: 12,
+    sceneId: 'SC-001',
+    characterIds: ['CH-002'],
+    speakerCharacterId: 'CH-002',
+    propIds: ['PR-002'],
+    shotSize: '中近景',
+    cameraAngle: '面台内向客人侧过肩机位',
+    blocking: '林晚端坐在面台外看着青花瓷碗热气阳春面',
+    actionDescription: '双手轻扶桌面',
+    dialogue: '谢谢陈叔。',
+  };
+
+  const compiled = compileShotConsistencyPayload(
+    customerMedCloseShot,
+    project.lockCard,
+    'minimax-h3',
+    { promptDialect: 'h3-official', episodeShots: [customerMedCloseShot] }
+  );
+
+  assert.ok(!compiled.referenceSlots.some((s) => s.assetType === 'scene'));
+  for (const [dialectName, text] of Object.entries(compiled.dialectPrompts ?? {})) {
+    assert.ok(!text.includes('筷筒'), `${dialectName} leaked 筷筒`);
+    assert.ok(!text.includes('醋瓶'), `${dialectName} leaked 醋瓶`);
+    assert.ok(!text.includes('不锈钢锅'), `${dialectName} leaked 不锈钢锅`);
+    assert.ok(!text.includes('蒸汽锅口'), `${dialectName} leaked 蒸汽锅口 onto customer shot`);
+  }
+  assert.ok(!compiled.compiledImagePrompt.includes('筷筒'));
+  assert.ok(!compiled.compiledImagePrompt.includes('不锈钢锅'));
+});
+
+
